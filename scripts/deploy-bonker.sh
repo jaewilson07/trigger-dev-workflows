@@ -201,6 +201,18 @@ if [ -n "$EXTERNAL" ]; then
   fi
   cp "$CFG_DIR/$CFG_SUBDIR/feeds.yaml" "$PROJECT_DIR/feeds.yaml"
 
+  # Optional runtime env for the external project, e.g. rss-feed-factory's
+  # FEED_REGISTRY_SOURCE / FEED_COLLECTION_IDS / DATACREW_API_TOKEN (the
+  # Stage A cutover, rss-feed-factory#70). Lives in the config repo beside
+  # feeds.yaml, so flipping the switch is a config PR, not a bonker edit.
+  # NEVER echo this file — it holds secrets. Printed as key names only.
+  if [ -f "$CFG_DIR/$CFG_SUBDIR/$PROJECT.env" ]; then
+    echo "── Loading $CFG_SUBDIR/$PROJECT.env"
+    sed -n 's/^[[:space:]]*\(export[[:space:]]\+\)\{0,1\}\([A-Za-z_][A-Za-z0-9_]*\)=.*/  key: \2/p' \
+      "$CFG_DIR/$CFG_SUBDIR/$PROJECT.env"
+    set -a; . "$CFG_DIR/$CFG_SUBDIR/$PROJECT.env"; set +a
+  fi
+
   EXT_LOCK_HASH=$(sha256sum "$PROJECT_DIR/package-lock.json" | cut -d' ' -f1)
   EXT_STAMP="$PROJECT_DIR/node_modules/.deploy-lock-sha256"
   if [ "$(cat "$EXT_STAMP" 2>/dev/null || true)" != "$EXT_LOCK_HASH" ]; then
