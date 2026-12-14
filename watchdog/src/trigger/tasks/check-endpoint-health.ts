@@ -4,6 +4,7 @@ import {
   endpointUrl,
   evaluateReadiness,
   probeEndpoint,
+  targetHeaders,
 } from "../../lib/infra-health.js";
 import type { EndpointResult, InfraCheckPayload } from "../../lib/infra-health.js";
 
@@ -45,7 +46,7 @@ export const checkEndpointHealth = task({
     const results: EndpointResult[] = [];
     for (const target of ENDPOINT_TARGETS) {
       const url = endpointUrl(target);
-      const result = evaluateReadiness(target.name, url, await probeEndpoint(url), target.evaluator);
+      const result = evaluateReadiness(target.name, url, await probeEndpoint(url, undefined, await targetHeaders(target)), target.evaluator);
 
       if (result.status !== "ok") {
         logger.warn("check-endpoint-health: endpoint is not ready", {

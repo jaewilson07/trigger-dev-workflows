@@ -191,6 +191,14 @@ export type EndpointTarget = {
    * report-only, as before.
    */
   alertOnTransition?: boolean;
+  /**
+   * A credential header the endpoint needs. The value is read from the env var
+   * `secretName`, falling back to Infisical (`/datacrew`) under the same name,
+   * and is never logged. When neither has it the probe goes out without the
+   * header, the endpoint answers 401 and the row reads unhealthy: a missing
+   * secret is loud, not a silent "ok".
+   */
+  auth?: { header: string; secretName: string };
 };
 
 /**
@@ -260,6 +268,20 @@ export const ENDPOINT_TARGETS: EndpointTarget[] = [
     evaluator: "http-ok",
     alertOnTransition: true,
   },
+  {
+    // mdrag's queue health (mdrag#3210): 503 + status="critical" while any Lane
+    // is not draining (depth, oldest-job age, failure ratio, stalled workers).
+    // On 2026-12-14 ~20,000 graph jobs had waited up to 15 days while every
+    // other check was green. Reached on ai-network (task runners join it), so
+    // no public route. Needs X-Internal-Secret: queue depths are not public.
+    name: "mdrag queues /api/v1/health/queues",
+    envVar: "MDRAG_INTERNAL_URL",
+    defaultBaseUrl: "http://mdrag-local:8017",
+    path: "/api/v1/health/queues",
+    evaluator: "status-ok",
+    alertOnTransition: true,
+    auth: { header: "X-Internal-Secret", secretName: "MDRAG_INTERNAL_SECRET" },
+  },
 ];
 
 export function endpointUrl(target: EndpointTarget, env: NodeJS.ProcessEnv = process.env): string {
@@ -316,7 +338,11 @@ function describeFetchError(error: unknown): string {
 }
 
 /** NEVER THROWS — the same contract `runCommand` keeps. */
-export async function probeEndpoint(url: string, timeoutMs = 10_000): Promise<ReadyProbe> {
+export async function probeEndpoint(
+  url: string,
+  timeoutMs = 10_000,
+  extraHeaders: Record<string, string> = {}
+): Promise<ReadyProbe> {
   let res: Response;
   try {
     res = await fetch(url, {
@@ -325,6 +351,7 @@ export async function probeEndpoint(url: string, timeoutMs = 10_000): Promise<Re
         // these hosts, which reads as an outage and is not one. See AGENTS.md.
         "User-Agent": "datacrew-trigger-infra-health/2.0",
         Accept: "application/json",
+        ...extraHeaders,
       },
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -438,6 +465,42 @@ export function readinessAdvisories(body: Record<string, unknown>): string[] {
  * that grows fields does not break this check and a gateway that loses them
  * does not silently pass.
  */
+/**
+ * A readiness body may carry a one-line `summary` of what is wrong (mdrag's
+ * queue health does: "maintenance: depth, oldest_age (depth 19973, oldest
+ * 14.4d, ...)"). Put it in the note so the Slack alert says why, not only that.
+ */
+function describeSummary(body: Record<string, unknown>): string {
+  const summary = typeof body.summary === "string" ? body.summary.trim() : "";
+  return summary ? ` — ${summary.slice(0, 400)}` : "";
+}
+
+/**
+ * The extra headers a target's probe sends (its `auth`). Env first, Infisical
+ * second; on any failure, no header (the endpoint's 401 then reports it).
+ */
+export async function targetHeaders(
+  target: EndpointTarget,
+  env: Record<string, string | undefined> = process.env,
+  fetchSecret: (name: string) => Promise<string> = defaultFetchSecret
+): Promise<Record<string, string>> {
+  if (!target.auth) return {};
+  let value = (env[target.auth.secretName] ?? "").trim();
+  if (!value) {
+    try {
+      value = (await fetchSecret(target.auth.secretName)).trim();
+    } catch {
+      value = "";
+    }
+  }
+  return value ? { [target.auth.header]: value } : {};
+}
+
+async function defaultFetchSecret(name: string): Promise<string> {
+  const { fetchInfisicalSecret } = await import("./infisical.js");
+  return fetchInfisicalSecret(name);
+}
+
 export function evaluateReadiness(
   name: string,
   url: string,
@@ -559,7 +622,7 @@ export function evaluateReadiness(
       url,
       status: "degraded",
       httpStatus,
-      note: `HTTP ${httpStatus}${reported ? ` (status="${reported}")` : ""}${describeBackends(body)}`,
+      note: `HTTP ${httpStatus}${reported ? ` (status="${reported}")` : ""}${describeBackends(body)}${describeSummary(body)}`,
       advisories,
     };
   }
@@ -579,7 +642,7 @@ export function evaluateReadiness(
       url,
       status: "degraded",
       httpStatus,
-      note: `status="${reported}"${describeBackends(body)}`,
+      note: `status="${reported}"${describeBackends(body)}${describeSummary(body)}`,
       advisories,
     };
   }
