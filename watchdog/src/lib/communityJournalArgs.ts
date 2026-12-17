@@ -1,7 +1,7 @@
 /**
  * Shared `uv run` argv-tail builder for `domoCommunityJournal.ts` and
- * `slackCommunityJournal.ts` — both clone-and-invoke `jaewilson07/datacrew`'s
- * `.agents/runbooks/daily-slack-updates/{domo,slack}-community-journal/
+ * `slackCommunityJournal.ts` — both clone-and-invoke `jaewilson07/datacrew-space`'s
+ * `.agents/skills/slack-digest/{domo,slack}-community-journal/
  * scripts/main.py`.
  *
  * **Bug this fixes:** both tasks used to unconditionally `getSecret("ANTHROPIC_API_KEY", ...)`
