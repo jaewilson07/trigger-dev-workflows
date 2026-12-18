@@ -1,5 +1,5 @@
 import { schedules, logger } from "@trigger.dev/sdk";
-import { ENDPOINT_TARGETS, endpointUrl, evaluateReadiness, probeEndpoint } from "../lib/infra-health.js";
+import { ENDPOINT_TARGETS, endpointUrl, evaluateReadiness, probeEndpoint, targetHeaders } from "../lib/infra-health.js";
 import type { EndpointResult } from "../lib/infra-health.js";
 import { decideTransitions } from "../lib/endpointTransitionCore.js";
 import type { EndpointState } from "../lib/endpointTransitionCore.js";
@@ -24,7 +24,7 @@ export const endpointTransitionMonitor = schedules.task({
     const results: EndpointResult[] = [];
     for (const target of targets) {
       const url = endpointUrl(target);
-      results.push(evaluateReadiness(target.name, url, await probeEndpoint(url), target.evaluator));
+      results.push(evaluateReadiness(target.name, url, await probeEndpoint(url, undefined, await targetHeaders(target)), target.evaluator));
     }
     const previous = (await previousRunOutput<{ state?: EndpointState }>(SELF_ID))?.state ?? null;
     const { state, messages } = decideTransitions(previous, results);

@@ -11,6 +11,7 @@ import {
   SERVICE_GROUPS,
   VOICE_GATEWAY_DEFAULT_BASE_URL,
   ENDPOINT_TARGETS,
+  targetHeaders,
 } from "./infra-health.js";
 import type { EndpointResult, InfraHealthReport, ReadyProbe } from "./infra-health.js";
 
@@ -433,4 +434,49 @@ test("http-ok accepts any 2xx body and flags other statuses as degraded", () => 
   assert.equal(ok.status, "ok");
   const bad = evaluateReadiness("livekit", "http://x/", { outcome: "responded", httpStatus: 502, json: undefined, jsonParsed: false, snippet: "" }, "http-ok");
   assert.equal(bad.status, "degraded");
+});
+
+// --- mdrag queue health (mdrag#3210) ---------------------------------------
+
+const MDRAG_QUEUES = "mdrag queues /api/v1/health/queues";
+
+test("mdrag queue health is polled for transitions with the internal secret", () => {
+  const target = ENDPOINT_TARGETS.find((t) => t.name === MDRAG_QUEUES);
+  assert.ok(target);
+  assert.equal(target.alertOnTransition, true);
+  assert.equal(target.evaluator, "status-ok");
+  assert.deepEqual(target.auth, { header: "X-Internal-Secret", secretName: "MDRAG_INTERNAL_SECRET" });
+  assert.equal(endpointUrl(target, {}), "http://mdrag-local:8017/api/v1/health/queues");
+});
+
+test("a critical mdrag queue reads unhealthy and the note carries mdrag's summary", () => {
+  const summary = "maintenance: depth, oldest_age (depth 19973, oldest 14.4d, workers 1, failed 0/0 since last check)";
+  const result = evaluateReadiness(MDRAG_QUEUES, "u", {
+    outcome: "responded",
+    httpStatus: 503,
+    json: { status: "critical", summary, lanes: [] },
+    jsonParsed: true,
+    snippet: "",
+  });
+  assert.equal(result.status, "degraded");
+  assert.match(result.note, /status="critical"/);
+  assert.ok(result.note.includes(summary));
+});
+
+test("targetHeaders: env first, Infisical second, nothing when neither has it", async () => {
+  const target = ENDPOINT_TARGETS.find((t) => t.name === MDRAG_QUEUES);
+  assert.ok(target);
+  assert.deepEqual(await targetHeaders(target, { MDRAG_INTERNAL_SECRET: "env-s" }, async () => "inf-s"), {
+    "X-Internal-Secret": "env-s",
+  });
+  assert.deepEqual(await targetHeaders(target, {}, async () => "inf-s"), { "X-Internal-Secret": "inf-s" });
+  assert.deepEqual(
+    await targetHeaders(target, {}, async () => {
+      throw new Error("no infisical");
+    }),
+    {}
+  );
+  const plain = ENDPOINT_TARGETS.find((t) => t.name === "llama-swap /v1/models");
+  assert.ok(plain);
+  assert.deepEqual(await targetHeaders(plain, {}, async () => "never"), {});
 });
