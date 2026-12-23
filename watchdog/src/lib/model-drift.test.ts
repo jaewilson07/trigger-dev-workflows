@@ -7,11 +7,14 @@ import {
   buildRevisionIssue,
   createHfClient,
   diffFiles,
+  driftKey,
   filesMarker,
   newFamilyRepos,
   parseFilesMarker,
+  revisionMarker,
   runModelDriftSweep,
   servedModelNames,
+  sweepFailure,
   type HfClient,
   type HfModelInfo,
   type IssueClient,
@@ -345,4 +348,27 @@ test("shipped manifest: deployed hashes are well formed and house pins what cubb
   const house = m.models.find((x) => x.servedAs?.includes("qwen4-35b-a3b"));
   assert.ok(house, "the house model is watched");
   assert.ok(m.coverage, "coverage check is on");
+});
+
+test("every shipped repo's marker fits GitHub's 256-character search limit", () => {
+  const shipped = JSON.parse(readFileSync(new URL("../../src/config/model-watch.json", import.meta.url), "utf8")) as ModelWatchManifest;
+  for (const w of shipped.models.flatMap((m) => m.repos)) {
+    const hashes = Object.fromEntries((w.deployedFiles ?? []).map((f) => [f.path, "f".repeat(64)]));
+    const marker = revisionMarker(w.repo, driftKey(w, { ...info("a".repeat(40)), hashes }));
+    // Leaves room for the repo, type and `in:body` qualifiers the client adds.
+    assert.ok(marker.length <= 160, `${w.repo}: ${marker.length}`);
+  }
+});
+
+test("drift key changes when any one hash changes in its last character", () => {
+  const w = { repo: "r", role: "x", deployedFiles: [{ path: "a", sha256: "0" }, { path: "b", sha256: "0" }] };
+  const key = (b: string) => driftKey(w, { ...info("s"), hashes: { a: "1".repeat(64), b } });
+  assert.notEqual(key("2".repeat(64)), key("2".repeat(63) + "3"));
+  assert.equal(key("2".repeat(64)), key("2".repeat(64)));
+});
+
+test("one check that could not run fails the run; none passes it", () => {
+  assert.equal(sweepFailure({ checked: 12, errors: [] }), null);
+  assert.match(sweepFailure({ checked: 12, errors: ["boom"] }) ?? "", /1 check.*boom/);
+  assert.ok(sweepFailure({ checked: 12, errors: Array(23).fill("down") }));
 });

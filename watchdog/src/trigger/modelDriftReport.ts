@@ -6,6 +6,7 @@ import {
   createIssueClient,
   readRepoFile,
   runModelDriftSweep,
+  sweepFailure,
   type ModelWatchManifest,
 } from "../lib/model-drift.js";
 
@@ -71,9 +72,8 @@ export const modelDriftReport = schedules.task({
 
     // A check that could not run is an error worth a failed run (failure-alert
     // then files it), but only after every other check was still attempted.
-    if (result.errors.length && result.errors.length === result.checked) {
-      throw new Error(`model-drift-report: every check failed: ${result.errors[0]}`);
-    }
+    const failure = sweepFailure(result);
+    if (failure) throw new Error(`model-drift-report: ${failure}`);
     return {
       filed: result.findings.filter((f) => f.action === "filed").length,
       errors: result.errors.length,

@@ -29,6 +29,9 @@
  * imports so it runs under watchdog's plain `tsc`-then-`node --test` harness.
  */
 
+import { createHash } from "node:crypto";
+
+
 const HF_API = "https://huggingface.co/api/models";
 const GITHUB_API = "https://api.github.com";
 
@@ -239,11 +242,13 @@ export function diffFiles(previous: string[] | null, current: string[]): string[
 export const revisionMarker = (repo: string, sha: string) => `model-drift:${repo}@${sha}`;
 /**
  * What a revision issue is deduped on: the upstream content of the deployed files when they are listed (so
- * later README commits do not re-file the same weights), otherwise the commit.
+ * later README commits do not re-file the same weights), otherwise the commit. A digest, because GitHub's
+ * issue search answers 422 to a query over 256 characters and one watched repo has 33 files.
  */
 export function driftKey(watched: WatchedRepo, info: HfModelInfo): string {
   if (!watched.deployedFiles?.length) return info.sha;
-  return watched.deployedFiles.map((f) => (info.hashes?.[f.path] ?? "gone").slice(0, 16)).join("+");
+  const content = watched.deployedFiles.map((f) => `${f.path}=${info.hashes?.[f.path] ?? "gone"}`).join("\n");
+  return createHash("sha256").update(content).digest("hex");
 }
 export const coverageMarker = (name: string) => `model-drift-uncovered:${name}`;
 export const familyMarker = (repo: string) => `model-drift-family:${repo}`;
@@ -598,4 +603,13 @@ export async function runModelDriftSweep(deps: {
   }
 
   return { issueRepo: issues.repo, findings, errors, checked };
+}
+
+/**
+ * Why the run should fail, or null. Any check that could not run counts: a check that errors every week in a
+ * green run is a model nobody is watching.
+ */
+export function sweepFailure(result: { checked: number; errors: string[] }): string | null {
+  if (!result.errors.length) return null;
+  return `${result.errors.length} check(s) could not run (${result.checked} repos checked): ${result.errors.join("; ")}`;
 }
