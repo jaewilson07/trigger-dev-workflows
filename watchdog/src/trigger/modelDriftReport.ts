@@ -4,6 +4,7 @@ import manifest from "../config/model-watch.json" with { type: "json" };
 import {
   createHfClient,
   createIssueClient,
+  readRepoFile,
   runModelDriftSweep,
   type ModelWatchManifest,
 } from "../lib/model-drift.js";
@@ -49,6 +50,7 @@ export const modelDriftReport = schedules.task({
       hf: createHfClient(),
       primary: createIssueClient(ghToken, m.issueRepo),
       fallback: createIssueClient(ghToken, m.fallbackIssueRepo),
+      readServedConfig: m.coverage && (() => readRepoFile(ghToken, m.issueRepo, m.coverage!.path)),
     });
 
     for (const f of result.findings) {
