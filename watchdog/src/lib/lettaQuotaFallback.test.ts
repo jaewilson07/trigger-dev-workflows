@@ -4,6 +4,7 @@ import {
   classifyProbe,
   decide,
   estimatePromptTokens,
+  HOUSE,
   quotaResetHint,
   readFallback,
   runFallback,
@@ -11,7 +12,6 @@ import {
 } from "./lettaQuotaFallback.js";
 import type { AgentState, ConversationState, LettaApi, ModelConfig, Quotas } from "./lettaQuotaFallback.js";
 
-const HOUSE: ModelConfig = { model: "gateway/qwen3.8-27b", context_window_limit: 90000, max_tokens: 4096 };
 const LETTA: ModelConfig = { model: "letta/auto-chat", context_window_limit: 128000, max_tokens: 8192 };
 const EXCLUDE = ["letta-quota-probe", "paperclip-verify"];
 const NOW = new Date("2026-10-20T12:00:00Z");
@@ -443,4 +443,162 @@ test("runFallback: excluded and skipped agents' conversations are never touched"
   });
   await runFallback(api, deps);
   assert.deepEqual(convPatches, []);
+});
+
+test("HOUSE is the gateway's `house` handle", () => {
+  assert.equal(HOUSE.model, "gateway/house");
+});
+
+// The gateway retired this house handle while agents could still sit on it; it now answers 404.
+const RETIRED = "gateway/qwen3.8-27b";
+// A live gateway handle that is not the house model.
+const SONNET = "gateway/sonnet";
+
+test("decide: a recorded switch left on a retired house handle reverts once quota is back", async () => {
+  const act = await run(agent("emma", RETIRED, { metadata: record() }), FULL, 20000, new Date("2026-10-21T00:05:00Z"));
+  assert.deepEqual(act, { kind: "revert", to: LETTA });
+});
+
+test("decide: a recorded switch on a retired house handle is held, never a noop, while it cannot revert", async () => {
+  const a = agent("emma", RETIRED, { metadata: record() });
+  assert.equal((await run(a, EMPTY)).kind, "hold");
+  assert.equal((await run(a, FULL)).kind, "hold"); // before resets_at
+  assert.equal((await run(a, {})).kind, "hold"); // quota state unknown
+});
+
+test("decide: a hand switch off the gateway is left alone", async () => {
+  assert.equal((await run(agent("emma", "anthropic/claude", { metadata: record() }), FULL)).kind, "noop");
+});
+
+test("runFallback: a hold moves an agent and its recorded conversation off a retired handle, keeping the originals", async () => {
+  const metadata = record({ conversations: { c: "letta/auto" } });
+  const convPatches: { id: string; model: string }[] = [];
+  const { api, patches } = fakeApi([agent("a", RETIRED, { metadata })], {
+    listConversations: async () => [
+      { id: "c", model: RETIRED },
+      { id: "hand", model: RETIRED }, // not in the record: moved too, but nothing to restore
+    ],
+    patchConversation: async (id, model) => {
+      convPatches.push({ id, model });
+    },
+  });
+  const out = await runFallback(api, deps);
+  assert.deepEqual(patches, [{ id: "a", body: { ...HOUSE, metadata } }]);
+  assert.deepEqual(convPatches, [{ id: "c", model: HOUSE.model }, { id: "hand", model: HOUSE.model }]);
+  assert.equal(out[0].action, "hold");
+});
+
+test("runFallback: a revert from a retired handle restores the agent and its conversations", async () => {
+  const convPatches: { id: string; model: string }[] = [];
+  const { api, patches } = fakeApi([agent("a", RETIRED, { metadata: record({ conversations: { c: "letta/auto" } }) })], {
+    getQuotas: async () => FULL,
+    patchConversation: async (id, model) => {
+      convPatches.push({ id, model });
+    },
+  });
+  const out = await runFallback(api, { ...deps, now: new Date("2026-10-21T00:05:00Z") });
+  assert.deepEqual(patches, [{ id: "a", body: { ...LETTA, metadata: {} } }]);
+  assert.deepEqual(convPatches, [{ id: "c", model: "letta/auto" }]);
+  assert.equal(out[0].reason, `${RETIRED} -> ${LETTA.model}`);
+});
+
+const PAST_RESET = new Date("2026-10-21T00:05:00Z");
+const UNKNOWN: Quotas = {};
+
+const sweepApi = (agents: AgentState[], conversations: ConversationState[], over: Partial<LettaApi> = {}) => {
+  const convPatches: { id: string; model: string }[] = [];
+  const fake = fakeApi(agents, {
+    listConversations: async () => conversations,
+    patchConversation: async (id, model) => {
+      convPatches.push({ id, model });
+    },
+    ...over,
+  });
+  return { ...fake, convPatches };
+};
+
+test("runFallback: an agent hand-moved to gateway/sonnet, and its recorded conversation on it, are left alone", async () => {
+  for (const [quotas, now] of [[EMPTY, NOW], [UNKNOWN, NOW], [FULL, PAST_RESET]] as const) {
+    const metadata = record({ conversations: { c: "letta/auto" } });
+    const { api, patches, convPatches } = sweepApi([agent("a", SONNET, { metadata })], [{ id: "c", model: SONNET }], {
+      getQuotas: async () => quotas,
+    });
+    const out = await runFallback(api, { ...deps, now });
+    assert.deepEqual(patches, []);
+    assert.deepEqual(convPatches, []);
+    assert.equal(out[0].action, "noop");
+  }
+});
+
+test("runFallback: a hold leaves a recorded conversation pinned to gateway/sonnet alone", async () => {
+  const metadata = record({ conversations: { c: "letta/auto" } });
+  const { api, convPatches } = sweepApi([agent("a", HOUSE.model, { metadata })], [{ id: "c", model: SONNET }]);
+  await runFallback(api, deps);
+  assert.deepEqual(convPatches, []);
+});
+
+test("runFallback: an agent and a conversation on the retired handle with no record move to house, recording nothing", async () => {
+  for (const quotas of [EMPTY, UNKNOWN, FULL]) {
+    const { api, patches, convPatches } = sweepApi(
+      [agent("a", RETIRED, { metadata: { owner: "emma" } })],
+      [{ id: "c", model: RETIRED }, { id: "s", model: SONNET }],
+      { getQuotas: async () => quotas },
+    );
+    const out = await runFallback(api, deps);
+    assert.deepEqual(patches, [{ id: "a", body: { ...HOUSE } }]);
+    assert.deepEqual(convPatches, [{ id: "c", model: HOUSE.model }]);
+    assert.equal(out[0].action, "move");
+  }
+});
+
+test("runFallback: a retired conversation moves even when its agent needs no change", async () => {
+  for (const model of [HOUSE.model, SONNET, LETTA.model]) {
+    const { api, patches, convPatches } = sweepApi([agent("a", model)], [{ id: "c", model: RETIRED }], { getQuotas: async () => FULL });
+    const out = await runFallback(api, deps);
+    assert.deepEqual(patches, []);
+    assert.deepEqual(convPatches, [{ id: "c", model: HOUSE.model }]);
+    assert.equal(out[0].action, "move");
+  }
+});
+
+test("runFallback: a retired agent or conversation whose prompt does not fit house is skipped and logged", async () => {
+  const logged: string[] = [];
+  for (const model of [RETIRED, SONNET]) {
+    const { api, patches, convPatches } = sweepApi([agent(model, model)], [{ id: "c", model: RETIRED }], {
+      promptTokens: async () => 100000,
+    });
+    const out = await runFallback(api, { ...deps, log: (msg) => logged.push(msg) });
+    assert.deepEqual(patches, []);
+    assert.deepEqual(convPatches, []);
+    assert.equal(out[0].action, "skip");
+    assert.match(out[0].reason, /does not fit house context/);
+  }
+  assert.deepEqual(logged, [`${RETIRED} skip`, `${SONNET} skip`]);
+});
+
+test("runFallback: an excluded agent's retired conversation is not touched", async () => {
+  const { api, patches, convPatches } = sweepApi([agent("paperclip-verify", RETIRED)], [{ id: "c", model: RETIRED }]);
+  await runFallback(api, deps);
+  assert.deepEqual(patches, []);
+  assert.deepEqual(convPatches, []);
+});
+
+test("runFallback: a revert moves an unrecorded retired conversation and does not overwrite a restored one", async () => {
+  const metadata = record({ conversations: { c: "letta/auto" } });
+  const { api, convPatches } = sweepApi(
+    [agent("a", HOUSE.model, { metadata })],
+    [{ id: "c", model: RETIRED }, { id: "hand", model: RETIRED }],
+    { getQuotas: async () => FULL },
+  );
+  const out = await runFallback(api, { ...deps, now: PAST_RESET });
+  assert.deepEqual(convPatches, [{ id: "c", model: "letta/auto" }, { id: "hand", model: HOUSE.model }]);
+  assert.equal(out[0].action, "revert");
+});
+
+test("runFallback: a record naming the retired handle as previous is never restored to it", async () => {
+  const metadata = record({ previous: { ...HOUSE, model: RETIRED }, conversations: { c: "letta/auto" } });
+  const { api, patches, convPatches } = sweepApi([agent("a", HOUSE.model, { metadata })], [], { getQuotas: async () => FULL });
+  await runFallback(api, { ...deps, now: PAST_RESET });
+  assert.deepEqual(patches, [{ id: "a", body: { ...HOUSE, metadata: {} } }]);
+  assert.deepEqual(convPatches, [{ id: "c", model: "letta/auto" }]);
 });

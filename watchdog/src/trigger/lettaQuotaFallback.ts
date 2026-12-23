@@ -1,7 +1,7 @@
 import { schedules, logger, tags } from "@trigger.dev/sdk";
 import { getSecret } from "@datacrew/trigger-shared";
-import { classifyProbe, estimatePromptTokens, runFallback } from "../lib/lettaQuotaFallback.js";
-import type { AgentState, ConversationState, LettaApi, ModelConfig, ProbeResult } from "../lib/lettaQuotaFallback.js";
+import { classifyProbe, estimatePromptTokens, HOUSE, runFallback } from "../lib/lettaQuotaFallback.js";
+import type { AgentState, ConversationState, LettaApi, ProbeResult } from "../lib/lettaQuotaFallback.js";
 
 /**
  * Every 5 minutes: is Letta Cloud's model quota exhausted? If so, move every
@@ -29,8 +29,6 @@ const EXCLUDE = (process.env.LETTA_QUOTA_FALLBACK_EXCLUDE ?? `${PROBE_AGENT_NAME
   .split(",")
   .map((s) => s.trim())
   .filter(Boolean);
-// llama-chat-swap on cubby runs --ctx-size 98304 (infra-cubby#245); leave headroom for the turn.
-const HOUSE: ModelConfig = { model: "gateway/qwen3.8-27b", context_window_limit: 90000, max_tokens: 4096 };
 const PAGE = 100;
 
 type LettaAgent = {

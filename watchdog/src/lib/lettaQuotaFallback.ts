@@ -45,12 +45,27 @@
  * Sleeptime agents are included; exclude them if their background work starves
  * the slot.
  *
+ * Retired house handles (`isRetiredHouse`) answer 404, so an agent or a
+ * conversation on one is moved to the current house model whatever the quota
+ * state. With no record there is nothing to restore, so none is written.
+ *
  * Out of scope: `executive-assistant/lib/letta-fallback.ts` sends a
  * per-request `letta/auto-fast` override, which bypasses the agent's model and
  * so still hits the quota.
  */
 
 export type ModelConfig = { model: string; context_window_limit: number; max_tokens: number };
+
+// llama-chat-swap on cubby runs --ctx-size 98304 (infra-cubby#245); leave headroom for the turn.
+export const HOUSE: ModelConfig = { model: "gateway/house", context_window_limit: 90000, max_tokens: 4096 };
+
+// Former house handles the gateway no longer serves: the list of handles to move off. An entry can
+// go once no agent or conversation is on it.
+const RETIRED_HOUSE_HANDLES: ReadonlySet<string> = new Set(["gateway/qwen3.8-27b"]);
+
+export function isRetiredHouse(handle: string): boolean {
+  return RETIRED_HOUSE_HANDLES.has(handle);
+}
 
 export type FallbackRecord = {
   previous: ModelConfig;
@@ -86,11 +101,12 @@ export type Action =
   | { kind: "skip"; reason: string }
   | { kind: "switch"; record: FallbackRecord }
   | { kind: "hold"; record: FallbackRecord }
-  | { kind: "revert"; to: ModelConfig };
+  | { kind: "revert"; to: ModelConfig }
+  | { kind: "move" };
 
 export type Summary = {
   agent: string;
-  action: "noop" | "skip" | "switch" | "hold" | "revert" | "error";
+  action: "noop" | "skip" | "switch" | "hold" | "revert" | "move" | "error";
   reason: string;
 };
 
@@ -173,6 +189,20 @@ function sameRecord(a: FallbackRecord, b: FallbackRecord | null): boolean {
   return b !== null && norm(a) === norm(b);
 }
 
+function isExcluded(agent: AgentState, exclude: string[]): boolean {
+  return exclude.includes(agent.id) || exclude.includes(agent.name);
+}
+
+/** Why an agent's prompt cannot go on the house model, or null when it fits. */
+async function houseFitProblem(house: ModelConfig, promptTokens: () => Promise<number | null>): Promise<string | null> {
+  const tokens = await promptTokens();
+  if (tokens === null) return "prompt size unknown";
+  if (tokens + house.max_tokens > house.context_window_limit) {
+    return `prompt ${tokens} tokens + reply ${house.max_tokens} does not fit house context ${house.context_window_limit}`;
+  }
+  return null;
+}
+
 export type DecideCtx = {
   exclude: string[];
   promptTokens: () => Promise<number | null>;
@@ -185,16 +215,19 @@ export async function decide(
   house: ModelConfig,
   ctx: DecideCtx,
 ): Promise<Action> {
-  if (ctx.exclude.includes(agent.id) || ctx.exclude.includes(agent.name)) {
+  if (isExcluded(agent, ctx.exclude)) {
     return { kind: "noop", reason: "excluded" };
   }
   const rec = readFallback(agent.metadata);
 
-  if (agent.model === house.model) {
+  // A recorded switch still on a retired house handle answers 404, so where it cannot revert yet it
+  // is held (which moves it) rather than left to wait.
+  const stale = rec !== null && isRetiredHouse(agent.model);
+  if (agent.model === house.model || stale) {
     if (!rec) return { kind: "noop", reason: "on house model by hand; leaving it" };
     const tier = tierFor(rec.previous.model);
     const state = tier ? tiers[tier]?.state ?? "unknown" : "ok";
-    if (state === "unknown") return { kind: "noop", reason: "quota state unknown" };
+    if (state === "unknown") return stale ? { kind: "hold", record: rec } : { kind: "noop", reason: "quota state unknown" };
     if (state === "exhausted") {
       // Keep resets_at current while held: letta-channels shows it as "backup model until ...",
       // and a record from an old window would show a past time forever. Only a real window end
@@ -204,9 +237,15 @@ export async function decide(
       return { kind: "hold", record: resets_at === rec.resets_at ? rec : { ...rec, resets_at } };
     }
     if (rec.resets_at && ctx.now < new Date(rec.resets_at)) {
-      return { kind: "noop", reason: `waiting for quota window end ${rec.resets_at}` };
+      return stale ? { kind: "hold", record: rec } : { kind: "noop", reason: `waiting for quota window end ${rec.resets_at}` };
     }
-    return { kind: "revert", to: rec.previous };
+    // A record can name a retired handle (another writer may save whatever the agent was on).
+    return { kind: "revert", to: isRetiredHouse(rec.previous.model) ? house : rec.previous };
+  }
+
+  if (isRetiredHouse(agent.model)) {
+    const problem = await houseFitProblem(house, ctx.promptTokens);
+    return problem ? { kind: "skip", reason: problem } : { kind: "move" };
   }
 
   const tier = tierFor(agent.model);
@@ -218,14 +257,8 @@ export async function decide(
   if (!agent.contextWindow || !agent.maxTokens) {
     return { kind: "skip", reason: "current model config incomplete; a switch could not be reverted" };
   }
-  const tokens = await ctx.promptTokens();
-  if (tokens === null) return { kind: "skip", reason: "prompt size unknown" };
-  if (tokens + house.max_tokens > house.context_window_limit) {
-    return {
-      kind: "skip",
-      reason: `prompt ${tokens} tokens + reply ${house.max_tokens} does not fit house context ${house.context_window_limit}`,
-    };
-  }
+  const problem = await houseFitProblem(house, ctx.promptTokens);
+  if (problem) return { kind: "skip", reason: problem };
   return {
     kind: "switch",
     record: {
@@ -271,47 +304,52 @@ export async function runFallback(api: LettaApi, deps: RunDeps): Promise<Summary
   for (const agent of await api.listAgents()) {
     const label = agent.name || agent.id;
     try {
-      const action = await decide(agent, tiers, deps.house, {
-        exclude: deps.exclude,
-        // Letta Cloud cannot always size a prompt; unknown means skip, never error.
-        promptTokens: () =>
-          api.promptTokens(agent.id).catch((e) => {
-            log(`${label} prompt size lookup failed`, { error: String(e) });
-            return null;
-          }),
-        now,
-      });
+      // Letta Cloud cannot always size a prompt; unknown means skip, never error.
+      const promptTokens = () =>
+        api.promptTokens(agent.id).catch((e) => {
+          log(`${label} prompt size lookup failed`, { error: String(e) });
+          return null;
+        });
+      const action = await decide(agent, tiers, deps.house, { exclude: deps.exclude, promptTokens, now });
       const metadata = { ...(agent.metadata ?? {}) };
       if (action.kind === "switch" || action.kind === "hold") {
         // A conversation pinned to its own model ignores the agent's, so move those too.
-        const pinned = (await api.listConversations(agent.id)).filter((c) => c.model?.startsWith("letta/"));
+        const listed = await api.listConversations(agent.id);
+        const pinned = listed.filter((c) => c.model?.startsWith("letta/"));
+        // Conversations on a retired house handle are re-pointed but never recorded: there is
+        // nothing to restore them to beyond what the record already holds.
+        const retired = listed.filter((c) => c.model && isRetiredHouse(c.model));
+        const moving = [...pinned, ...retired];
+        const offRetired = action.kind === "hold" && isRetiredHouse(agent.model);
+        const setModel = action.kind === "switch" || offRetired;
         const conversations = { ...action.record.conversations, ...Object.fromEntries(pinned.map((c) => [c.id, c.model as string])) };
         const record: FallbackRecord = { ...action.record, ...(Object.keys(conversations).length ? { conversations } : {}) };
         const stored = readFallback(agent.metadata);
-        // A switch always writes (it changes the model); a hold writes only what changed.
-        const write = action.kind === "switch" || !sameRecord(record, stored);
-        if (!write && !pinned.length) {
+        // Changing the agent's model always writes; otherwise a hold writes only what changed.
+        const write = setModel || !sameRecord(record, stored);
+        if (!write && !moving.length) {
           out.push({ agent: label, action: "noop", reason: "already on house model" });
         } else {
           if (write) {
             // Record first: if a conversation PATCH fails, the revert still knows what to restore.
             metadata.auto_fallback = record;
-            await api.patchAgent(agent.id, action.kind === "switch" ? { ...deps.house, metadata } : { metadata });
+            await api.patchAgent(agent.id, setModel ? { ...deps.house, metadata } : { metadata });
           }
           const failed: string[] = [];
-          for (const c of pinned) {
+          for (const c of moving) {
             await api.patchConversation(c.id, deps.house.model).catch((e) => {
               failed.push(c.id);
               log(`${label} conversation ${c.id} not moved`, { error: String(e) });
             });
           }
-          const moved = `${pinned.length - failed.length} conversation(s) moved`;
+          const moved = `${moving.length - failed.length} conversation(s) moved`;
           const notes =
             action.kind === "switch"
               ? [`${action.record.previous.model} -> ${deps.house.model} until ${action.record.resets_at}`, moved]
               : [
+                  ...(offRetired ? [`${agent.model} -> ${deps.house.model}`] : []),
                   ...(record.resets_at !== stored?.resets_at ? [`resets_at refreshed to ${record.resets_at}`] : []),
-                  ...(pinned.length ? [moved] : []),
+                  ...(moving.length ? [moved] : []),
                 ];
           out.push(
             failed.length
@@ -326,9 +364,48 @@ export async function runFallback(api: LettaApi, deps: RunDeps): Promise<Summary
         }
         delete metadata.auto_fallback;
         await api.patchAgent(agent.id, { ...action.to, metadata });
-        out.push({ agent: label, action: "revert", reason: `${deps.house.model} -> ${action.to.model}` });
+        out.push({ agent: label, action: "revert", reason: `${agent.model} -> ${action.to.model}` });
+      } else if (action.kind === "move") {
+        // No record: there is no earlier model to restore.
+        await api.patchAgent(agent.id, { ...deps.house });
+        out.push({ agent: label, action: "move", reason: `${agent.model} -> ${deps.house.model}` });
       } else {
         out.push({ agent: label, action: action.kind, reason: action.reason });
+      }
+
+      // switch and hold already moved retired conversations; every other agent is checked here.
+      if (action.kind !== "switch" && action.kind !== "hold" && !isExcluded(agent, deps.exclude)) {
+        // A revert has just restored the recorded ones, so leave those be.
+        const restored = action.kind === "revert" ? readFallback(agent.metadata)?.conversations : undefined;
+        const retired = (await api.listConversations(agent.id)).filter(
+          (c) => c.model && isRetiredHouse(c.model) && !restored?.[c.id],
+        );
+        if (retired.length) {
+          const summary = out[out.length - 1];
+          const problem = await houseFitProblem(deps.house, promptTokens);
+          if (problem) {
+            if (summary.action === "noop") out[out.length - 1] = { agent: label, action: "skip", reason: problem };
+            else if (summary.action !== "skip") summary.reason += `; retired conversation(s) not moved: ${problem}`;
+          } else {
+            const failed: string[] = [];
+            for (const c of retired) {
+              await api.patchConversation(c.id, deps.house.model).catch((e) => {
+                failed.push(c.id);
+                log(`${label} conversation ${c.id} not moved`, { error: String(e) });
+              });
+            }
+            const moved = `${retired.length - failed.length} conversation(s) moved`;
+            out[out.length - 1] = {
+              agent: label,
+              action: failed.length ? "error" : summary.action === "noop" ? "move" : summary.action,
+              reason: [
+                ...(summary.action === "noop" ? [] : [summary.reason]),
+                moved,
+                ...(failed.length ? [`failed: ${failed.join(", ")}`] : []),
+              ].join("; "),
+            };
+          }
+        }
       }
     } catch (e) {
       out.push({ agent: label, action: "error", reason: String(e instanceof Error ? e.message : e) });
