@@ -51,12 +51,12 @@ const SHA_CACHE_KEY = "DOMO_DOCS_LAST_PROCESSED_SHA";
 
 const DEFAULT_DAYS = 30;
 // Matches the `datacrew` repo variable `DATACREW_DOMO_DOCS_MIN_DATE` as of this
-// migration (verified live via `gh variable list --repo jaewilson07/datacrew-space`).
+// migration (verified live via `gh variable list --repo jaewilson07/datacrew` (pre-rename name)).
 // It's a floor date the maintainer moves occasionally to keep very old renamed/
 // re-touched docs out of the digest, not something this task needs to compute —
 // a manual trigger can still override it via the payload.
 const DEFAULT_MIN_DATE = "2026-03-12";
-// Same source: `gh variable list --repo jaewilson07/datacrew-space`.
+// Same source: `gh variable list --repo jaewilson07/datacrew` (pre-rename name).
 const DEFAULT_CANVAS_CHANNEL_ID = "C0APDCU48GP";
 const DEFAULT_CANVAS_ID = "F0AQ9FR8X6Z";
 
@@ -151,7 +151,7 @@ async function runDomoDocsReport(payload: DomoDocsReportPayload): Promise<DomoDo
 
   // `datacrew` is jaewilson07-owned and private. HECTOR_GH_PAT (the
   // hector-dcs bot account, used by crewRagDomoScrape.ts for crew-rag-domo)
-  // cannot see it — confirmed live, GET /repos/jaewilson07/datacrew-space with
+  // cannot see it — confirmed live, GET /repos/jaewilson07/datacrew (pre-rename name) with
   // HECTOR_GH_PAT returns 404, same failure mode already documented for
   // mdrag in crewRagDomoScrape.ts. JAEWILSON07_GH_PAT (authenticated as
   // jaewilson07 themself) returns 200. Root of the Infisical tree, not

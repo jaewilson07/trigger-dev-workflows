@@ -14,7 +14,7 @@ import { describeOrchestratorFailure, parseOrchestratorResult } from "../lib/orc
  * checkout) and on `jaewilson07/datacrew-space`'s capture-path replacement
  * (`slack_ingest.py`'s per-message `POST /ingest/text` -> per-channel
  * `POST /ingest/transcript` upsert) that dependency required — both landed
- * (`jaewilson07/datacrew-space#537`) before this task was written.
+ * (`jaewilson07/datacrew#537`) before this task was written.
  *
  * `watchdog`, not `executive-assistant`, per ADR-001 — identical reasoning to
  * `domoCommunityJournal.ts`: a cron pipeline keeping mdrag's `datacrew`
