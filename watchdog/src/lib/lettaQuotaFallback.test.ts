@@ -4,6 +4,7 @@ import {
   classifyProbe,
   decide,
   estimatePromptTokens,
+  HOUSE,
   quotaResetHint,
   readFallback,
   runFallback,
@@ -11,7 +12,6 @@ import {
 } from "./lettaQuotaFallback.js";
 import type { AgentState, ConversationState, LettaApi, ModelConfig, Quotas } from "./lettaQuotaFallback.js";
 
-const HOUSE: ModelConfig = { model: "gateway/qwen3.8-27b", context_window_limit: 90000, max_tokens: 4096 };
 const LETTA: ModelConfig = { model: "letta/auto-chat", context_window_limit: 128000, max_tokens: 8192 };
 const EXCLUDE = ["letta-quota-probe", "paperclip-verify"];
 const NOW = new Date("2026-10-20T12:00:00Z");
@@ -443,4 +443,60 @@ test("runFallback: excluded and skipped agents' conversations are never touched"
   });
   await runFallback(api, deps);
   assert.deepEqual(convPatches, []);
+});
+
+test("HOUSE is the gateway's `house` handle", () => {
+  assert.equal(HOUSE.model, "gateway/house");
+});
+
+// The gateway can retire a house handle while agents still sit on it; it then answers 404.
+const RETIRED = "gateway/retired-house";
+
+test("decide: a recorded switch left on a retired house handle reverts once quota is back", async () => {
+  const act = await run(agent("emma", RETIRED, { metadata: record() }), FULL, 20000, new Date("2026-10-21T00:05:00Z"));
+  assert.deepEqual(act, { kind: "revert", to: LETTA });
+});
+
+test("decide: a recorded switch on a retired house handle is held, never a noop, while it cannot revert", async () => {
+  const a = agent("emma", RETIRED, { metadata: record() });
+  assert.equal((await run(a, EMPTY)).kind, "hold");
+  assert.equal((await run(a, FULL)).kind, "hold"); // before resets_at
+  assert.equal((await run(a, {})).kind, "hold"); // quota state unknown
+});
+
+test("decide: a retired handle without a record, or a hand switch off the gateway, is left alone", async () => {
+  assert.equal((await run(agent("idris", RETIRED), EMPTY)).kind, "noop");
+  assert.equal((await run(agent("emma", "anthropic/claude", { metadata: record() }), FULL)).kind, "noop");
+});
+
+test("runFallback: a hold moves an agent and its recorded conversation off a retired handle, keeping the originals", async () => {
+  const metadata = record({ conversations: { c: "letta/auto" } });
+  const convPatches: { id: string; model: string }[] = [];
+  const { api, patches } = fakeApi([agent("a", RETIRED, { metadata })], {
+    listConversations: async () => [
+      { id: "c", model: RETIRED },
+      { id: "hand", model: RETIRED }, // not in the record: not ours to move
+    ],
+    patchConversation: async (id, model) => {
+      convPatches.push({ id, model });
+    },
+  });
+  const out = await runFallback(api, deps);
+  assert.deepEqual(patches, [{ id: "a", body: { ...HOUSE, metadata } }]);
+  assert.deepEqual(convPatches, [{ id: "c", model: HOUSE.model }]);
+  assert.equal(out[0].action, "hold");
+});
+
+test("runFallback: a revert from a retired handle restores the agent and its conversations", async () => {
+  const convPatches: { id: string; model: string }[] = [];
+  const { api, patches } = fakeApi([agent("a", RETIRED, { metadata: record({ conversations: { c: "letta/auto" } }) })], {
+    getQuotas: async () => FULL,
+    patchConversation: async (id, model) => {
+      convPatches.push({ id, model });
+    },
+  });
+  const out = await runFallback(api, { ...deps, now: new Date("2026-10-21T00:05:00Z") });
+  assert.deepEqual(patches, [{ id: "a", body: { ...LETTA, metadata: {} } }]);
+  assert.deepEqual(convPatches, [{ id: "c", model: "letta/auto" }]);
+  assert.equal(out[0].reason, `${RETIRED} -> ${LETTA.model}`);
 });

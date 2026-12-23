@@ -52,6 +52,9 @@
 
 export type ModelConfig = { model: string; context_window_limit: number; max_tokens: number };
 
+// llama-chat-swap on cubby runs --ctx-size 98304 (infra-cubby#245); leave headroom for the turn.
+export const HOUSE: ModelConfig = { model: "gateway/house", context_window_limit: 90000, max_tokens: 4096 };
+
 export type FallbackRecord = {
   previous: ModelConfig;
   switched_at: string;
@@ -173,6 +176,11 @@ function sameRecord(a: FallbackRecord, b: FallbackRecord | null): boolean {
   return b !== null && norm(a) === norm(b);
 }
 
+/** True when the two handles come from the same provider (the part before the "/"). */
+function sameProvider(a: string, b: string): boolean {
+  return a.split("/")[0] === b.split("/")[0];
+}
+
 export type DecideCtx = {
   exclude: string[];
   promptTokens: () => Promise<number | null>;
@@ -190,11 +198,14 @@ export async function decide(
   }
   const rec = readFallback(agent.metadata);
 
-  if (agent.model === house.model) {
+  // A recorded switch whose model is another handle of the house provider sits on a house handle
+  // since renamed: the gateway may answer 404 for it, so hold it (which moves it) rather than wait.
+  const stale = rec !== null && agent.model !== house.model && sameProvider(agent.model, house.model);
+  if (agent.model === house.model || stale) {
     if (!rec) return { kind: "noop", reason: "on house model by hand; leaving it" };
     const tier = tierFor(rec.previous.model);
     const state = tier ? tiers[tier]?.state ?? "unknown" : "ok";
-    if (state === "unknown") return { kind: "noop", reason: "quota state unknown" };
+    if (state === "unknown") return stale ? { kind: "hold", record: rec } : { kind: "noop", reason: "quota state unknown" };
     if (state === "exhausted") {
       // Keep resets_at current while held: letta-channels shows it as "backup model until ...",
       // and a record from an old window would show a past time forever. Only a real window end
@@ -204,7 +215,7 @@ export async function decide(
       return { kind: "hold", record: resets_at === rec.resets_at ? rec : { ...rec, resets_at } };
     }
     if (rec.resets_at && ctx.now < new Date(rec.resets_at)) {
-      return { kind: "noop", reason: `waiting for quota window end ${rec.resets_at}` };
+      return stale ? { kind: "hold", record: rec } : { kind: "noop", reason: `waiting for quota window end ${rec.resets_at}` };
     }
     return { kind: "revert", to: rec.previous };
   }
@@ -284,34 +295,44 @@ export async function runFallback(api: LettaApi, deps: RunDeps): Promise<Summary
       const metadata = { ...(agent.metadata ?? {}) };
       if (action.kind === "switch" || action.kind === "hold") {
         // A conversation pinned to its own model ignores the agent's, so move those too.
-        const pinned = (await api.listConversations(agent.id)).filter((c) => c.model?.startsWith("letta/"));
+        const listed = await api.listConversations(agent.id);
+        const pinned = listed.filter((c) => c.model?.startsWith("letta/"));
+        // Conversations we moved earlier that sit on a renamed house handle. They are re-pointed but
+        // not re-recorded: the record already holds the model to restore.
+        const renamed = listed.filter(
+          (c) => c.model && c.model !== deps.house.model && sameProvider(c.model, deps.house.model) && action.record.conversations?.[c.id],
+        );
+        const moving = [...pinned, ...renamed];
+        const agentRenamed = action.kind === "hold" && agent.model !== deps.house.model;
+        const setModel = action.kind === "switch" || agentRenamed;
         const conversations = { ...action.record.conversations, ...Object.fromEntries(pinned.map((c) => [c.id, c.model as string])) };
         const record: FallbackRecord = { ...action.record, ...(Object.keys(conversations).length ? { conversations } : {}) };
         const stored = readFallback(agent.metadata);
-        // A switch always writes (it changes the model); a hold writes only what changed.
-        const write = action.kind === "switch" || !sameRecord(record, stored);
-        if (!write && !pinned.length) {
+        // Changing the agent's model always writes; otherwise a hold writes only what changed.
+        const write = setModel || !sameRecord(record, stored);
+        if (!write && !moving.length) {
           out.push({ agent: label, action: "noop", reason: "already on house model" });
         } else {
           if (write) {
             // Record first: if a conversation PATCH fails, the revert still knows what to restore.
             metadata.auto_fallback = record;
-            await api.patchAgent(agent.id, action.kind === "switch" ? { ...deps.house, metadata } : { metadata });
+            await api.patchAgent(agent.id, setModel ? { ...deps.house, metadata } : { metadata });
           }
           const failed: string[] = [];
-          for (const c of pinned) {
+          for (const c of moving) {
             await api.patchConversation(c.id, deps.house.model).catch((e) => {
               failed.push(c.id);
               log(`${label} conversation ${c.id} not moved`, { error: String(e) });
             });
           }
-          const moved = `${pinned.length - failed.length} conversation(s) moved`;
+          const moved = `${moving.length - failed.length} conversation(s) moved`;
           const notes =
             action.kind === "switch"
               ? [`${action.record.previous.model} -> ${deps.house.model} until ${action.record.resets_at}`, moved]
               : [
+                  ...(agentRenamed ? [`${agent.model} -> ${deps.house.model}`] : []),
                   ...(record.resets_at !== stored?.resets_at ? [`resets_at refreshed to ${record.resets_at}`] : []),
-                  ...(pinned.length ? [moved] : []),
+                  ...(moving.length ? [moved] : []),
                 ];
           out.push(
             failed.length
@@ -326,7 +347,7 @@ export async function runFallback(api: LettaApi, deps: RunDeps): Promise<Summary
         }
         delete metadata.auto_fallback;
         await api.patchAgent(agent.id, { ...action.to, metadata });
-        out.push({ agent: label, action: "revert", reason: `${deps.house.model} -> ${action.to.model}` });
+        out.push({ agent: label, action: "revert", reason: `${agent.model} -> ${action.to.model}` });
       } else {
         out.push({ agent: label, action: action.kind, reason: action.reason });
       }
