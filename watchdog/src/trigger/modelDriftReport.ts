@@ -4,7 +4,9 @@ import manifest from "../config/model-watch.json" with { type: "json" };
 import {
   createHfClient,
   createIssueClient,
+  readRepoFile,
   runModelDriftSweep,
+  sweepFailure,
   type ModelWatchManifest,
 } from "../lib/model-drift.js";
 
@@ -38,6 +40,8 @@ async function safeAddTags(values: string[]): Promise<void> {
 export const modelDriftReport = schedules.task({
   id: "model-drift-report",
   cron: { pattern: "0 16 * * 1", environments: ["PRODUCTION"] },
+  // No retry: issue search is indexed late, so a second attempt could file the first one's issues again.
+  retry: { maxAttempts: 1 },
   run: async (payload: SchedulePayload) => {
     await safeAddTags(["model-drift", "huggingface", "github"]);
     logger.info("starting model-drift-report", { timestamp: payload.timestamp.toISOString() });
@@ -49,6 +53,7 @@ export const modelDriftReport = schedules.task({
       hf: createHfClient(),
       primary: createIssueClient(ghToken, m.issueRepo),
       fallback: createIssueClient(ghToken, m.fallbackIssueRepo),
+      readServedConfig: m.coverage && (() => readRepoFile(ghToken, m.issueRepo, m.coverage!.path)),
     });
 
     for (const f of result.findings) {
@@ -69,9 +74,8 @@ export const modelDriftReport = schedules.task({
 
     // A check that could not run is an error worth a failed run (failure-alert
     // then files it), but only after every other check was still attempted.
-    if (result.errors.length && result.errors.length === result.checked) {
-      throw new Error(`model-drift-report: every check failed: ${result.errors[0]}`);
-    }
+    const failure = sweepFailure(result);
+    if (failure) throw new Error(`model-drift-report: ${failure}`);
     return {
       filed: result.findings.filter((f) => f.action === "filed").length,
       errors: result.errors.length,

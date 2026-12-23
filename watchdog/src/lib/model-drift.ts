@@ -11,7 +11,9 @@
  *
  * Every filed issue carries hidden markers:
  *
- *   `<!-- model-drift:<repo>@<sha> -->`   one per upstream revision
+ *   `<!-- model-drift:<repo>@<key> -->`   one per upstream change: the commit, or the
+ *                                         hashes of `deployedFiles` when listed
+ *   `<!-- model-drift-uncovered:<name> -->`  one per served model nobody watches
  *   `<!-- model-drift-family:<repo> -->`  one per newly seen family repo
  *   `<!-- model-drift-files:<json> -->`   file list at filing time, so the next
  *                                         issue for that repo can say which
@@ -27,6 +29,9 @@
  * imports so it runs under watchdog's plain `tsc`-then-`node --test` harness.
  */
 
+import { createHash } from "node:crypto";
+
+
 const HF_API = "https://huggingface.co/api/models";
 const GITHUB_API = "https://api.github.com";
 
@@ -34,9 +39,17 @@ const GITHUB_API = "https://api.github.com";
 // Manifest types
 // ---------------------------------------------------------------------------
 
+/** A weight file as deployed: its path in the repo and the sha256 HuggingFace lists for it (LFS). */
+export type DeployedFile = { path: string; sha256: string };
+
 export type WatchedRepo = {
   repo: string;
   role: string;
+  /**
+   * The files we run, by content. When set, "changed" means one of them has different bytes upstream or is
+   * gone; README edits and other quants are quiet. Record the hash of the file ON THE HOST, not upstream's.
+   */
+  deployedFiles?: DeployedFile[];
   /** Commit sha we run. When set, "changed" means upstream sha differs. */
   pinnedRevision?: string;
 };
@@ -47,12 +60,16 @@ export type FamilyWatch = {
   /** Regex a repo id must match to count as a new family member. */
   pattern: string;
   flags?: string;
+  /** ISO date overriding `watchSince`, for a family whose existing members were already reviewed. */
+  since?: string;
 };
 
 export type WatchedModel = {
   id: string;
   name: string;
   deployedIn: string;
+  /** Model names in llama-swap's config that this entry covers (see `coverage`). */
+  servedAs?: string[];
   pinnedFiles: string[];
   repos: WatchedRepo[];
   families: FamilyWatch[];
@@ -66,6 +83,11 @@ export type ModelWatchManifest = {
   watchSince: string;
   maxNewFamilyIssuesPerRun: number;
   filePattern: string;
+  /**
+   * The llama-swap config in `issueRepo` listing what is served. A name in it that no entry's `servedAs`
+   * covers is reported, so swapping a model cannot leave this manifest watching the old one.
+   */
+  coverage?: { path: string; ignore: string[] };
   models: WatchedModel[];
 };
 
@@ -79,6 +101,8 @@ export type HfModelInfo = {
   lastModified: string;
   createdAt?: string;
   files: string[];
+  /** sha256 by path, for LFS files. */
+  hashes?: Record<string, string>;
 };
 
 export type HfFamilyHit = { id: string; createdAt: string };
@@ -101,12 +125,12 @@ export function createHfClient(fetchImpl: typeof fetch = fetch, token?: string):
 
   return {
     async model(repo) {
-      const d = (await getJson(`${HF_API}/${repo}`)) as {
+      const d = (await getJson(`${HF_API}/${repo}?blobs=true`)) as {
         id?: string;
         sha?: string;
         lastModified?: string;
         createdAt?: string;
-        siblings?: Array<{ rfilename: string }>;
+        siblings?: Array<{ rfilename: string; lfs?: { sha256?: string } }>;
       };
       if (!d.sha || !d.lastModified) throw new Error(`HuggingFace ${repo}: response had no sha/lastModified`);
       return {
@@ -115,6 +139,9 @@ export function createHfClient(fetchImpl: typeof fetch = fetch, token?: string):
         lastModified: d.lastModified,
         createdAt: d.createdAt,
         files: (d.siblings ?? []).map((s) => s.rfilename),
+        hashes: Object.fromEntries(
+          (d.siblings ?? []).flatMap((s) => (s.lfs?.sha256 ? [[s.rfilename, s.lfs.sha256] as const] : []))
+        ),
       };
     },
     async search(author, search) {
@@ -134,8 +161,21 @@ export type RepoAssessment = {
   reason: string;
 };
 
-/** Pinned repos compare by sha; unpinned ones by lastModified vs `watchSince`. */
+/** Deployed files compare by content, pinned repos by commit, unpinned ones by lastModified vs `watchSince`. */
 export function assessRepo(watched: WatchedRepo, info: HfModelInfo, watchSince: string): RepoAssessment {
+  if (watched.deployedFiles?.length) {
+    const hashes = info.hashes ?? {};
+    // An API change that drops the hashes must not read as "every file is gone" or as "all current".
+    if (!Object.keys(hashes).length) throw new Error(`HuggingFace ${watched.repo}: response had no file hashes`);
+    const drift = watched.deployedFiles.flatMap((f) => {
+      const upstream = hashes[f.path];
+      if (!upstream) return [`\`${f.path}\` is no longer in the repo`];
+      return upstream === f.sha256 ? [] : [`\`${f.path}\` was \`${f.sha256}\`, now \`${upstream}\``];
+    });
+    return drift.length
+      ? { changed: true, reason: `deployed weights changed: ${drift.join("; ")}` }
+      : { changed: false, reason: "every deployed file matches upstream" };
+  }
   if (watched.pinnedRevision) {
     return watched.pinnedRevision === info.sha
       ? { changed: false, reason: "upstream sha equals the pinned revision" }
@@ -161,7 +201,7 @@ export function newFamilyRepos(
   alreadyWatched: Set<string>,
   watchSince: string
 ): HfFamilyHit[] {
-  const since = Date.parse(watchSince);
+  const since = Date.parse(family.since ?? watchSince);
   return hits.filter(
     (h) =>
       Date.parse(h.createdAt) > since &&
@@ -173,6 +213,19 @@ export function newFamilyRepos(
 export function interestingFiles(files: string[], filePattern: string): string[] {
   const re = new RegExp(filePattern, "i");
   return files.filter((f) => re.test(f));
+}
+
+/** Names under the top-level `models:` key of a llama-swap config. Throws when there are none. */
+export function servedModelNames(configYaml: string): string[] {
+  const names: string[] = [];
+  let inModels = false;
+  for (const line of configYaml.split(/\r?\n/)) {
+    if (/^[^\s#]/.test(line)) inModels = /^models:\s*(#.*)?$/.test(line);
+    const key = inModels ? line.match(/^ {2}(?:"([^"]+)"|'([^']+)'|([^\s#"'][^\s:]*)):\s*(#.*)?$/) : null;
+    if (key) names.push(key[1] ?? key[2] ?? key[3]);
+  }
+  if (!names.length) throw new Error("llama-swap config has no entries under models:");
+  return names;
 }
 
 /** Files present now that the previous snapshot did not have. `null` = no snapshot. */
@@ -187,6 +240,17 @@ export function diffFiles(previous: string[] | null, current: string[]): string[
 // ---------------------------------------------------------------------------
 
 export const revisionMarker = (repo: string, sha: string) => `model-drift:${repo}@${sha}`;
+/**
+ * What a revision issue is deduped on: the upstream content of the deployed files when they are listed (so
+ * later README commits do not re-file the same weights), otherwise the commit. A digest, because GitHub's
+ * issue search answers 422 to a query over 256 characters and one watched repo has 33 files.
+ */
+export function driftKey(watched: WatchedRepo, info: HfModelInfo): string {
+  if (!watched.deployedFiles?.length) return info.sha;
+  const content = watched.deployedFiles.map((f) => `${f.path}=${info.hashes?.[f.path] ?? "gone"}`).join("\n");
+  return createHash("sha256").update(content).digest("hex");
+}
+export const coverageMarker = (name: string) => `model-drift-uncovered:${name}`;
 export const familyMarker = (repo: string) => `model-drift-family:${repo}`;
 /** Searched to find the previous snapshot of a repo (any revision). */
 export const repoSearchMarker = (repo: string) => `model-drift:${repo}@`;
@@ -210,7 +274,7 @@ export function parseFilesMarker(body: string): string[] | null {
 const PROBE_NOTE =
   "**Probe before deploy.** Do not swap this into a GPU_CRITICAL service directly. " +
   "Load it on GPU_BESTEFFORT first (quant, VRAM fit, tool-call/vision/embedding-dim behavior, latency), " +
-  "then deploy. Bump `pinnedRevision` in `watchdog/src/config/model-watch.json` in trigger-dev-workflows once an upgrade lands.";
+  "then deploy. Update `deployedFiles` (or `pinnedRevision`) in `watchdog/src/config/model-watch.json` in trigger-dev-workflows once an upgrade lands.";
 
 export type RevisionIssue = { title: string; body: string; marker: string };
 
@@ -224,8 +288,11 @@ export function buildRevisionIssue(args: {
   fallbackNote?: string;
 }): RevisionIssue {
   const { model, watched, info, assessment, newFiles, interesting } = args;
-  const marker = revisionMarker(watched.repo, info.sha);
-  const pinned = watched.pinnedRevision
+  const marker = revisionMarker(watched.repo, driftKey(watched, info));
+  const files = watched.deployedFiles?.map((f) => f.path) ?? model.pinnedFiles;
+  const pinned = watched.deployedFiles?.length
+    ? "pinned by file hash (below)"
+    : watched.pinnedRevision
     ? `\`${watched.pinnedRevision}\``
     : model.pinnedFiles.length
       ? "no revision pinned (weights downloaded by file name)"
@@ -235,7 +302,7 @@ export function buildRevisionIssue(args: {
     `**Watched repo:** [${watched.repo}](https://huggingface.co/${watched.repo}) - ${watched.role}`,
     `**Deployed in:** ${model.deployedIn}`,
     `**Current pinned revision:** ${pinned}`,
-    `**Current pinned files:** ${model.pinnedFiles.length ? model.pinnedFiles.map((f) => `\`${f}\``).join(", ") : "n/a"}`,
+    `**Current pinned files:** ${files.length ? files.map((f) => `\`${f}\``).join(", ") : "n/a"}`,
     "",
     "### What is new",
     `- Upstream revision: \`${info.sha}\` (${assessment.reason})`,
@@ -292,6 +359,25 @@ export function buildFamilyIssue(args: {
     body: lines.join("\n"),
     marker,
   };
+}
+
+export function buildCoverageIssue(args: { name: string; path: string; fallbackNote?: string }): {
+  title: string;
+  body: string;
+  marker: string;
+} {
+  const { name, path } = args;
+  const marker = coverageMarker(name);
+  const lines = [
+    `\`${name}\` is served by \`${path}\`, but no entry in the model-drift manifest covers it, so nobody is told when its weights change upstream.`,
+    "",
+    "Edit `watchdog/src/config/model-watch.json` in trigger-dev-workflows: add the name to the entry's `servedAs` and list the files on the host in `deployedFiles`. " +
+      "If this model replaced another one, replace that entry. If it is not a model, add it to `coverage.ignore`.",
+    "",
+    `<!-- ${marker} -->`,
+  ];
+  if (args.fallbackNote) lines.push("", args.fallbackNote);
+  return { title: `model-drift: ${name} is served but not watched`, body: lines.join("\n"), marker };
 }
 
 // ---------------------------------------------------------------------------
@@ -374,12 +460,26 @@ export function createIssueClient(ghToken: string, repo: string, fetchImpl: type
   };
 }
 
+/** Reads one text file from a repo's default branch. */
+export async function readRepoFile(ghToken: string, repo: string, path: string, fetchImpl: typeof fetch = fetch): Promise<string> {
+  const res = await fetchImpl(`${GITHUB_API}/repos/${repo}/contents/${path}`, {
+    headers: {
+      Authorization: `Bearer ${ghToken}`,
+      Accept: "application/vnd.github.raw+json",
+      "User-Agent": "trigger-dev-workflows-model-drift",
+    },
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) throw new Error(`GitHub contents ${repo}/${path} -> ${res.status}`);
+  return res.text();
+}
+
 // ---------------------------------------------------------------------------
 // Sweep
 // ---------------------------------------------------------------------------
 
 export type SweepFinding = {
-  kind: "revision" | "family";
+  kind: "revision" | "family" | "coverage";
   modelId: string;
   repo: string;
   action: "filed" | "would-file" | "deduped";
@@ -403,6 +503,8 @@ export async function runModelDriftSweep(deps: {
   fallback?: IssueClient;
   /** Report what would be filed; never create. Dedupe searches still run. */
   dryRun?: boolean;
+  /** Text of `manifest.coverage.path`. Required for the coverage check to run. */
+  readServedConfig?: () => Promise<string>;
   /** Override the manifest baseline (dry runs, backfills). */
   watchSince?: string;
 }): Promise<SweepResult> {
@@ -451,7 +553,7 @@ export async function runModelDriftSweep(deps: {
         const assessment = assessRepo(watched, info, watchSince);
         if (!assessment.changed) continue;
         const interesting = interestingFiles(info.files, manifest.filePattern);
-        const marker = revisionMarker(watched.repo, info.sha);
+        const marker = revisionMarker(watched.repo, driftKey(watched, info));
         let newFiles: string[] | null = null;
         // Only pay for the previous-snapshot lookup when we are about to file.
         if (!(await issues.findByMarker(marker))) {
@@ -487,5 +589,27 @@ export async function runModelDriftSweep(deps: {
     }
   }
 
+  if (manifest.coverage && deps.readServedConfig) {
+    const { path, ignore } = manifest.coverage;
+    const covered = new Set([...ignore, ...manifest.models.flatMap((m) => m.servedAs ?? [])]);
+    try {
+      for (const name of servedModelNames(await deps.readServedConfig())) {
+        if (!covered.has(name)) await file("coverage", name, name, buildCoverageIssue({ name, path, fallbackNote }));
+      }
+    } catch (err) {
+      if (err instanceof GitHubAccessError) throw err;
+      errors.push(`coverage ${path}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   return { issueRepo: issues.repo, findings, errors, checked };
+}
+
+/**
+ * Why the run should fail, or null. Any check that could not run counts: a check that errors every week in a
+ * green run is a model nobody is watching.
+ */
+export function sweepFailure(result: { checked: number; errors: string[] }): string | null {
+  if (!result.errors.length) return null;
+  return `${result.errors.length} check(s) could not run (${result.checked} repos checked): ${result.errors.join("; ")}`;
 }
