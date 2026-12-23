@@ -40,6 +40,8 @@ async function safeAddTags(values: string[]): Promise<void> {
 export const modelDriftReport = schedules.task({
   id: "model-drift-report",
   cron: { pattern: "0 16 * * 1", environments: ["PRODUCTION"] },
+  // No retry: issue search is indexed late, so a second attempt could file the first one's issues again.
+  retry: { maxAttempts: 1 },
   run: async (payload: SchedulePayload) => {
     await safeAddTags(["model-drift", "huggingface", "github"]);
     logger.info("starting model-drift-report", { timestamp: payload.timestamp.toISOString() });
