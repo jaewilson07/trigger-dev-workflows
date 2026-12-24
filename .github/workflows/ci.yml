@@ -41,7 +41,7 @@ jobs:
       - uses: actions/checkout@v7
 
       # uv only to provide `uvx pre-commit`; no Python project here.
-      - uses: astral-sh/setup-uv@v10.2.0 # astral publishes no floating major tag
+      - uses: astral-sh/setup-uv@v10.4.2 # astral publishes no floating major tag
         with:
           # Self-hosted runners keep uv's cache on a persistent volume (UV_CACHE_DIR);
           # saving it to the Actions cache would upload gigabytes. Hosted only.
