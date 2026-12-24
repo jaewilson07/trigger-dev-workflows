@@ -51,7 +51,7 @@ jobs:
       # The trigger-logging hook is a `language: system` node script.
       - uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "26"
 
       - uses: actions/cache@v6
         with:
