@@ -12,7 +12,7 @@
   "dependencies": {
     "@ai-sdk/anthropic": "^2.0.0",
     "@datacrew/trigger-shared": "*",
-    "@trigger.dev/sdk": "4.5.9",
+    "@trigger.dev/sdk": "4.9.10",
     "ai": "^5.0.0",
     "googleapis": "^144.0.0",
     "jsdom": "^24.1.3",

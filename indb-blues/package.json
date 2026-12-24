@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@datacrew/trigger-shared": "*",
-    "@trigger.dev/sdk": "4.5.9"
+    "@trigger.dev/sdk": "4.9.10"
   },
   "devDependencies": {
     "@types/node": "^24.3.0",
