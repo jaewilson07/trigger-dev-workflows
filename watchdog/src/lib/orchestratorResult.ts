@@ -1,6 +1,6 @@
 /**
  * Shared stdout/stderr contract for `domoCommunityJournal.ts` and
- * `slackCommunityJournal.ts` — both clone-and-invoke `jaewilson07/datacrew`'s
+ * `slackCommunityJournal.ts` — both clone-and-invoke `jaewilson07/datacrew-space`'s
  * `main.py` via `runUv()` (`packages/shared/src/git-uv.ts`) and need to (a)
  * parse the child's final JSON result off stdout and (b) surface a useful
  * error when the child exits non-zero.

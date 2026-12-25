@@ -25,7 +25,7 @@ import { describeOrchestratorFailure, parseOrchestratorResult } from "../lib/orc
  * Thin clone-and-invoke wrapper, per ADR-054 — all the real logic (fetch,
  * single-pass LLM classification, redaction, dual mdrag emit) lives in
  * `datacrew`'s own runbook
- * (`.agents/runbooks/daily-slack-updates/domo-community-journal/scripts/main.py`),
+ * (`.agents/skills/slack-digest/domo-community-journal/scripts/main.py`),
  * reusing `generate-community-forums-summary`'s `VanillaPost` extraction as its
  * deterministic layer — this task only clones, invokes `uv run`, and surfaces
  * the result. Same shape as `domoDocsReport.ts` (clone `datacrew`, `uv run
@@ -60,9 +60,9 @@ import { describeOrchestratorFailure, parseOrchestratorResult } from "../lib/orc
  * container would not work).
  */
 
-const DATACREW_REPO_URL = "https://github.com/jaewilson07/datacrew.git";
+const DATACREW_REPO_URL = "https://github.com/jaewilson07/datacrew-space.git";
 const ORCHESTRATOR_RELATIVE_PATH =
-  ".agents/runbooks/daily-slack-updates/domo-community-journal/scripts/main.py";
+  ".agents/skills/slack-digest/domo-community-journal/scripts/main.py";
 
 // Same folder the rest of this project's Infisical secrets live under
 // (crewRagDomoScrape.ts's HECTOR_GH_PAT/DATACREW_API_TOKEN, domoDocsReport.ts's

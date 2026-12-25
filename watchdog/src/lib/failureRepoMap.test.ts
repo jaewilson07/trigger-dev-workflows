@@ -119,9 +119,9 @@ test("getOwningRepo resolves every task id currently declared in each monitored 
 
 test("getOwningRepo: explicit overrides resolve to the expected repo", () => {
   assert.equal(getOwningRepo("watchdog", "crew-rag-domo-scrape"), "hector-dcs/crew-rag-domo");
-  assert.equal(getOwningRepo("watchdog", "domo-docs-report"), "jaewilson07/datacrew");
-  assert.equal(getOwningRepo("watchdog", "domo-community-journal"), "jaewilson07/datacrew");
-  assert.equal(getOwningRepo("watchdog", "slack-community-journal"), "jaewilson07/datacrew");
+  assert.equal(getOwningRepo("watchdog", "domo-docs-report"), "jaewilson07/datacrew-space");
+  assert.equal(getOwningRepo("watchdog", "domo-community-journal"), "jaewilson07/datacrew-space");
+  assert.equal(getOwningRepo("watchdog", "slack-community-journal"), "jaewilson07/datacrew-space");
 });
 
 test("getOwningRepo: unknown task id falls back to this repo, scoped per project", () => {

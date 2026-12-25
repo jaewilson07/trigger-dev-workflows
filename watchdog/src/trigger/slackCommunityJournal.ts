@@ -11,7 +11,7 @@ import { describeOrchestratorFailure, parseOrchestratorResult } from "../lib/orc
  * journal). The Domo Community half (#145) shipped first because it had no
  * dependency on mdrag's `Transcript(Document)` type; this half was blocked on
  * that type landing (mdrag#1464, ADR-0040 in the `simpleDiscordBot` umbrella
- * checkout) and on `jaewilson07/datacrew`'s capture-path replacement
+ * checkout) and on `jaewilson07/datacrew-space`'s capture-path replacement
  * (`slack_ingest.py`'s per-message `POST /ingest/text` -> per-channel
  * `POST /ingest/transcript` upsert) that dependency required — both landed
  * (`jaewilson07/datacrew#537`) before this task was written.
@@ -23,7 +23,7 @@ import { describeOrchestratorFailure, parseOrchestratorResult } from "../lib/orc
  * Thin clone-and-invoke wrapper, per ADR-054 — all the real logic (Slack
  * fetch, single-pass LLM classification, redaction, mdrag emit) lives in
  * `datacrew`'s own runbook
- * (`.agents/runbooks/daily-slack-updates/slack-community-journal/scripts/main.py`),
+ * (`.agents/skills/slack-digest/slack-community-journal/scripts/main.py`),
  * sharing its taxonomy/redaction/mdrag-client/windowing modules with
  * `domoCommunityJournal.ts`'s orchestrator via `datacrew`'s own
  * `_shared/scripts/` (not duplicated here) — this task only clones, invokes
@@ -58,9 +58,9 @@ import { describeOrchestratorFailure, parseOrchestratorResult } from "../lib/orc
  * of minting a new one.
  */
 
-const DATACREW_REPO_URL = "https://github.com/jaewilson07/datacrew.git";
+const DATACREW_REPO_URL = "https://github.com/jaewilson07/datacrew-space.git";
 const ORCHESTRATOR_RELATIVE_PATH =
-  ".agents/runbooks/daily-slack-updates/slack-community-journal/scripts/main.py";
+  ".agents/skills/slack-digest/slack-community-journal/scripts/main.py";
 
 // Same folder the rest of this project's Infisical secrets live under
 // (crewRagDomoScrape.ts's HECTOR_GH_PAT/DATACREW_API_TOKEN,

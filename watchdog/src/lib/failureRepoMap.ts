@@ -27,7 +27,7 @@
  *   declared", 46 runs) was a `crew-rag-domo` bug, fixed in
  *   `hector-dcs/crew-rag-domo#15`, not in this harness.
  * - `domo-docs-report` / `domo-community-journal` / `slack-community-journal`
- *   (watchdog) each clone+push `jaewilson07/datacrew`
+ *   (watchdog) each clone+push `jaewilson07/datacrew-space`
  *   (`DATACREW_REPO_URL` in each file) to publish generated content there —
  *   a push failure (branch protection, missing path, merge conflict against
  *   content someone else pushed) is that repo's config, not this harness's.
@@ -70,9 +70,9 @@ function overrideKey(projectKey: string, taskId: string): string {
 
 const FAILURE_REPO_OVERRIDES: Record<string, string> = {
   [overrideKey("watchdog", "crew-rag-domo-scrape")]: "hector-dcs/crew-rag-domo",
-  [overrideKey("watchdog", "domo-docs-report")]: "jaewilson07/datacrew",
-  [overrideKey("watchdog", "domo-community-journal")]: "jaewilson07/datacrew",
-  [overrideKey("watchdog", "slack-community-journal")]: "jaewilson07/datacrew",
+  [overrideKey("watchdog", "domo-docs-report")]: "jaewilson07/datacrew-space",
+  [overrideKey("watchdog", "domo-community-journal")]: "jaewilson07/datacrew-space",
+  [overrideKey("watchdog", "slack-community-journal")]: "jaewilson07/datacrew-space",
 };
 
 /**
