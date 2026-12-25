@@ -14,7 +14,7 @@
     "ssh2": "^1.17.0"
   },
   "devDependencies": {
-    "@types/node": "^24.3.0",
+    "@types/node": "^26.0.0",
     "typescript": "^5.6.3",
     "@types/ssh2": "^1.15.6"
   }
