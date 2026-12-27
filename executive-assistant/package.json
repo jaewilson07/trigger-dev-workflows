@@ -10,7 +10,7 @@
     "generate:mdrag-types": "node scripts/generate-mdrag-types.mjs"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "^2.0.0",
+    "@ai-sdk/anthropic": "^4.0.0",
     "@datacrew/trigger-shared": "*",
     "@trigger.dev/sdk": "4.5.9",
     "ai": "^5.0.0",
