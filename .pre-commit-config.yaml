@@ -27,6 +27,21 @@ repos:
       - id: mixed-line-ending
         args: [--fix=lf]
 
+  - repo: https://github.com/Yelp/detect-secrets
+    rev: v1.5.0
+    hooks:
+      - id: detect-secrets
+        # Create the baseline once with:  uvx detect-secrets scan > .secrets.baseline
+        # Workflow files ARE scanned: a hardcoded token in a workflow is a common mistake. Only lines
+        # that pin a commit SHA (an action ref or tooling-ref) are skipped, because the entropy plugins
+        # flag those and every SHA bump would otherwise break a baseline entry.
+        args:
+          - --baseline
+          - .secrets.baseline
+          - --exclude-lines
+          - '^\s*(-\s*)?(uses|tooling-ref):\s*\S*[0-9a-f]{40}'
+        exclude: '(^|/)(uv\.lock|\.secrets\.baseline)$'
+
   - repo: https://github.com/rhysd/actionlint
     rev: v1.7.12
     hooks:
