@@ -47,6 +47,11 @@ const NON_TERMINAL_STATUSES = new Set([
  * expiry (e.g. a delayed run whose TTL passed before it started). */
 const IGNORED_TERMINAL_STATUSES = new Set(["CANCELED", "EXPIRED"]);
 
+/** A run whose TTL passed before it started never ran, so it says nothing
+ * about the task: streaks and recovery look straight past it. A cancel is a
+ * person's act and does end a streak. */
+const NEVER_RAN_STATUS = "EXPIRED";
+
 /**
  * Everything else terminal — `COMPLETED_WITH_ERRORS`, `CRASHED`,
  * `SYSTEM_FAILURE`, `TIMED_OUT`, `FAILED`, `INTERRUPTED`, and any future or
@@ -97,6 +102,9 @@ export type TaskAssessment = {
   /** The list was full and every terminal run in it failed, so the streak may
    * be longer than `consecutiveFailures` and its first run is unknown. */
   streakCapped: boolean;
+  /** Every run read that says anything failed, so the streak may have begun
+   * before the window (or the 100 runs) that was read. */
+  firstRunUnknown: boolean;
   /** The leading run(s) that are failures, newest first. Empty when the most
    * recent terminal run succeeded. */
   streak: RawRun[];
@@ -104,8 +112,8 @@ export type TaskAssessment = {
   /** The newest terminal run, but ONLY when it actually succeeded — the
    * signal `runFailureAlertSweep` uses to comment-and-close any open issue
    * this task filed. `null` whenever there's nothing to recover from: no
-   * terminal runs yet, the newest terminal run failed, or it was
-   * canceled/expired (terminal but not a success). */
+   * terminal runs yet, the newest terminal run failed, or it was canceled
+   * (terminal but not a success). Expired runs are looked past. */
   recoveredRun: RawRun | null;
 };
 
@@ -117,7 +125,7 @@ export type TaskAssessment = {
  * worked since the last deploy" while ignoring a single one-off flake.
  */
 export function assessTaskRuns(taskId: string, runsNewestFirst: RawRun[]): TaskAssessment {
-  const terminal = runsNewestFirst.filter((r) => isTerminalStatus(r.status));
+  const terminal = runsNewestFirst.filter((r) => isTerminalStatus(r.status) && r.status !== NEVER_RAN_STATUS);
   if (terminal.length === 0) {
     return {
       taskId,
@@ -125,6 +133,7 @@ export function assessTaskRuns(taskId: string, runsNewestFirst: RawRun[]): TaskA
       reason: null,
       consecutiveFailures: 0,
       streakCapped: false,
+      firstRunUnknown: false,
       streak: [],
       latestVersion: null,
       recoveredRun: null,
@@ -140,6 +149,7 @@ export function assessTaskRuns(taskId: string, runsNewestFirst: RawRun[]): TaskA
     else break;
   }
   const consecutiveFailures = streak.length;
+  const firstRunUnknown = consecutiveFailures > 0 && consecutiveFailures === terminal.length;
 
   const onLatestVersion = latestVersion == null ? [] : terminal.filter((r) => r.version === latestVersion);
   // Requires >=2 terminal runs on the latest version -- a single failure
@@ -156,7 +166,8 @@ export function assessTaskRuns(taskId: string, runsNewestFirst: RawRun[]): TaskA
     shouldFile: reason !== null,
     reason,
     consecutiveFailures,
-    streakCapped: runsNewestFirst.length >= TASK_RUNS_CAP && consecutiveFailures === terminal.length,
+    streakCapped: firstRunUnknown && runsNewestFirst.length >= TASK_RUNS_CAP,
+    firstRunUnknown,
     streak,
     latestVersion,
     recoveredRun,
@@ -212,6 +223,14 @@ const DEFAULT_ISSUE_REPO_NOTE = "jaewilson07/trigger-dev-workflows";
 
 function failureCount(assessment: TaskAssessment): string {
   return `${assessment.consecutiveFailures}${assessment.streakCapped ? "+" : ""}`;
+}
+
+function firstRunLine(assessment: TaskAssessment, firstRun: RawRun): string {
+  if (assessment.streakCapped) {
+    return `**First failing run:** unknown — only the newest ${TASK_RUNS_CAP} runs are read, and none of them succeeded.`;
+  }
+  if (assessment.firstRunUnknown) return "**First failing run:** unknown — every run read in the window failed.";
+  return `**First failing run (this streak):** ${runLink(firstRun)} at ${firstRun.createdAt}`;
 }
 
 function runLink(run: RawRun): string {
@@ -278,9 +297,7 @@ export function buildFailureIssue(ctx: FailureContext): BuiltFailureIssue {
     `**Source:** ${sourcePath ? `\`${sourcePath}\`` : "not indexed — search the project for this task id"}`,
     "",
     reasonLine,
-    assessment.streakCapped
-      ? `**First failing run:** unknown — only the newest ${TASK_RUNS_CAP} runs are read, and none of them succeeded.`
-      : `**First failing run (this streak):** ${runLink(firstRun)} at ${firstRun.createdAt}`,
+    firstRunLine(assessment, firstRun),
     `**Last failing run:** ${runLink(latestRun)} at ${latestRun.createdAt}`,
     "",
     `**Error (${rawError.name}):**`,

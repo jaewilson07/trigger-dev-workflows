@@ -44,6 +44,10 @@ const MAX_PAGES = 100;
 const REQUEST_TIMEOUT_MS = 30_000;
 const LIST_DEADLINE_MS = 5 * 60_000;
 const COMMENT_THROTTLE_MS = 24 * 3_600_000;
+/** `author_association` values of people who may speak for the sweep. Anyone
+ * can open an issue in a public repo, and carry the markers in it. */
+const TRUSTED_ASSOCIATIONS = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+const ANY_MARKER_RE = /<!--\s*trigger-failure/;
 
 /**
  * Raised when a GitHub API call returns 403/404 — the signal to fall back
@@ -94,7 +98,8 @@ export type RepoIssue = GitHubIssueRef & {
 
 export type GitHubIssueClient = {
   /** Every issue of this client's repo, open and closed, without pull
-   * requests. Throws rather than return a shorter list. */
+   * requests and without issues from untrusted accounts. Throws rather than
+   * return a shorter list. */
   listIssues(): Promise<RepoIssue[]>;
   /** Issue number -> time of its newest comment, for comments since `since`.
    * Throws rather than return a shorter list. */
@@ -110,6 +115,8 @@ type IssueListItem = GitHubIssueRef & {
   body: string | null;
   state: "open" | "closed";
   closed_at: string | null;
+  author_association: string;
+  user: { login: string } | null;
   pull_request?: unknown;
 };
 
@@ -200,6 +207,37 @@ export function createGitHubIssueClient(
     });
   }
 
+  /** The login the token belongs to. */
+  async function ownLogin(): Promise<string> {
+    let res: Response;
+    let login: unknown;
+    try {
+      res = await request(`${GITHUB_API_BASE_URL}/user`);
+      login = res.status === 200 ? ((await res.json()) as { login?: unknown }).login : undefined;
+    } catch (err) {
+      // Never an access error: a refusal here says nothing about the repo.
+      if (err instanceof GitHubAccessError) throw new GitHubRequestError(err.message);
+      if (err instanceof GitHubRequestError) throw err;
+      throw new GitHubRequestError(`GitHub API /user: unreadable answer (${err instanceof Error ? err.name : typeof err})`);
+    }
+    if (typeof login !== "string") throw new GitHubRequestError(`GitHub API /user -> ${res.status}: no login`);
+    return login;
+  }
+
+  /**
+   * Issues from people with a say in the repo, and the sweep's own: GitHub can
+   * call the token's account an outsider (it may file in a public repo it has
+   * no role in), and ignoring its issues would file them again every sweep. Who
+   * that account is, is only asked when an outsider's issue carries a marker.
+   */
+  async function trustedOnly(items: IssueListItem[]): Promise<IssueListItem[]> {
+    const outsiders = items.filter((i) => !TRUSTED_ASSOCIATIONS.has(i.author_association));
+    const self = outsiders.some((i) => ANY_MARKER_RE.test(i.body ?? "")) ? await ownLogin() : null;
+    return items.filter(
+      (i) => TRUSTED_ASSOCIATIONS.has(i.author_association) || (self !== null && i.user?.login === self),
+    );
+  }
+
   return {
     async listIssues() {
       // Oldest first, so an issue opened while paging lands at the end. No
@@ -209,8 +247,7 @@ export function createGitHubIssueClient(
       const items = await readAllPages<IssueListItem>(
         `/repos/${repo}/issues?state=all&sort=created&direction=asc&per_page=${PAGE_SIZE}`,
       );
-      return items
-        .filter((i) => !i.pull_request)
+      return (await trustedOnly(items.filter((i) => !i.pull_request)))
         .map((i) => ({
           number: i.number,
           html_url: i.html_url,
@@ -326,6 +363,10 @@ function belongsToTask(issue: RepoIssue, projectKey: string, taskId: string): bo
   return keepExactTaskMatches([issue], taskId, mode).length > 0;
 }
 
+function openIssuesOfTask(issues: RepoIssue[], projectKey: string, taskId: string): RepoIssue[] {
+  return issues.filter((i) => i.state === "open" && belongsToTask(i, projectKey, taskId));
+}
+
 /**
  * The last closed of this task's closed issues, or `null`. Failures up to then
  * have been dealt with, whatever their error or the reason for closing. A
@@ -415,40 +456,71 @@ function openRepoSessions(ghToken: string, makeClient: ClientFactory, now: Date)
   };
 }
 
+/** Where the sweep files a task's issues: its owner, and the fallback. */
+function targetRepos(owningRepo: string): string[] {
+  return [...new Set([owningRepo, DEFAULT_OWNING_REPO])];
+}
+
+/** The repo's issues, or none when it refuses to be read and another repo
+ * stands in for it (the default repo's refusal is a `RepoUnreadError`). */
+async function issuesIfAllowed(session: RepoSession): Promise<RepoIssue[]> {
+  try {
+    return await session.issues();
+  } catch (err) {
+    if (err instanceof GitHubAccessError) return [];
+    throw err;
+  }
+}
+
 async function reportOneFailure(
   ctx: FailureContext,
+  detailUnavailable: boolean,
   repoSession: (repo: string) => RepoSession,
   now: Date
 ): Promise<FiledResult> {
   const { project, taskId, assessment } = ctx;
   const intendedRepo = getOwningRepo(project, taskId);
 
+  const done = (repo: string, action: FiledAction, issueNumber: number): FiledResult =>
+    ({ project, taskId, action, repo, issueNumber });
+
+  async function addTo(repo: string, issueNumber: number): Promise<FiledResult> {
+    const session = repoSession(repo);
+    const times = await session.commentTimes();
+    if (shouldThrottleComment(times.get(issueNumber) ?? null, now)) return done(repo, "throttled", issueNumber);
+    await session.client.commentOnIssue(issueNumber, buildFailureComment(ctx));
+    times.set(issueNumber, now);
+    return done(repo, "commented", issueNumber);
+  }
+
   async function fileAgainst(repo: string, fallbackFrom: string | null): Promise<FiledResult> {
     const session = repoSession(repo);
     const issue = buildFailureIssue(ctx);
     const issues = await session.issues();
-    const done = (action: FiledAction, issueNumber: number): FiledResult =>
-      ({ project, taskId, action, repo, issueNumber });
 
     const marker = buildFingerprintMarker(issue.fingerprint);
     const existing = issues.find((i) => i.state === "open" && i.body.includes(marker));
-    if (existing) {
-      const times = await session.commentTimes();
-      if (shouldThrottleComment(times.get(existing.number) ?? null, now)) return done("throttled", existing.number);
-      await session.client.commentOnIssue(existing.number, buildFailureComment(ctx));
-      times.set(existing.number, now);
-      return done("commented", existing.number);
-    }
+    if (existing) return addTo(repo, existing.number);
 
     const closed = lastClosedIssue(issues, project, taskId);
     if (closed && new Date(assessment.streak[0]!.createdAt) <= closed.closedAt) {
-      return done("already-closed", closed.number);
+      return done(repo, "already-closed", closed.number);
     }
 
     const body = fallbackFrom ? buildFallbackNote(fallbackFrom) + issue.body : issue.body;
     const created = await session.client.createIssue(issue.title, body, issue.labels);
     issues.push({ ...created, title: issue.title, body, state: "open", closedAt: null });
-    return done("created", created.number);
+    return done(repo, "created", created.number);
+  }
+
+  // Without the run's error the fingerprint says nothing about which failure
+  // this is, so any open issue of the task takes it.
+  if (detailUnavailable) {
+    for (const repo of targetRepos(intendedRepo)) {
+      const open = openIssuesOfTask(await issuesIfAllowed(repoSession(repo)), project, taskId);
+      const newest = open[open.length - 1];
+      if (newest) return addTo(repo, newest.number);
+    }
   }
 
   try {
@@ -463,46 +535,30 @@ async function reportOneFailure(
 
 /**
  * Recovery: `taskId`'s newest run succeeded — comment-and-close every open
- * issue it filed. Mirrors `reportOneFailure`'s repo resolution (try the
- * intended owning repo, fall back to the default only on a 403/404), but
- * there is nothing to fall back FROM/TO in the body since a close touches an
- * issue that already exists rather than creating one.
+ * issue it filed in `repo`. Called for the owning repo and for the fallback:
+ * an issue lands there when the owner can be read but not written.
  */
 async function closeRecoveredIssues(
   projectKey: string,
   taskId: string,
   recoveredRun: RawRun,
+  repo: string,
   repoSession: (repo: string) => RepoSession,
   now: Date
 ): Promise<FiledResult[]> {
-  const intendedRepo = getOwningRepo(projectKey, taskId);
+  const session = repoSession(repo);
+  const comment = buildRecoveryComment(recoveredRun);
 
-  async function closeAgainst(repo: string): Promise<FiledResult[]> {
-    const session = repoSession(repo);
-    const issues = await session.issues();
-    const comment = buildRecoveryComment(recoveredRun);
-
-    const results: FiledResult[] = [];
-    const open = issues.filter((i) => i.state === "open" && belongsToTask(i, projectKey, taskId));
-    for (const issue of open) {
-      const { number } = issue;
-      await session.client.commentOnIssue(number, comment);
-      await session.client.closeIssue(number);
-      issue.state = "closed";
-      issue.closedAt = now;
-      results.push({ project: projectKey, taskId, action: "recovered", repo, issueNumber: number });
-    }
-    return results;
+  const results: FiledResult[] = [];
+  for (const issue of openIssuesOfTask(await issuesIfAllowed(session), projectKey, taskId)) {
+    const { number } = issue;
+    await session.client.commentOnIssue(number, comment);
+    await session.client.closeIssue(number);
+    issue.state = "closed";
+    issue.closedAt = now;
+    results.push({ project: projectKey, taskId, action: "recovered", repo, issueNumber: number });
   }
-
-  try {
-    return await closeAgainst(intendedRepo);
-  } catch (err) {
-    if (err instanceof GitHubAccessError && intendedRepo !== DEFAULT_OWNING_REPO) {
-      return await closeAgainst(DEFAULT_OWNING_REPO);
-    }
-    throw err;
-  }
+  return results;
 }
 
 export type SweepDeps = {
@@ -589,7 +645,7 @@ export async function runFailureAlertSweep(deps: SweepDeps): Promise<SweepResult
 
         try {
           const ctx = { project: projectKey, taskId, assessment: enrichedAssessment };
-          filed.push(await reportOneFailure(ctx, repoSession, now));
+          filed.push(await reportOneFailure(ctx, !fetchResult.ok, repoSession, now));
         } catch (err) {
           recordTaskError(projectKey, taskId, err);
         }
@@ -597,10 +653,14 @@ export async function runFailureAlertSweep(deps: SweepDeps): Promise<SweepResult
       }
 
       if (assessment.recoveredRun) {
-        try {
-          filed.push(...(await closeRecoveredIssues(projectKey, taskId, assessment.recoveredRun, repoSession, now)));
-        } catch (err) {
-          recordTaskError(projectKey, taskId, err);
+        // Each repo on its own, so one that fails does not keep the other open.
+        for (const repo of targetRepos(getOwningRepo(projectKey, taskId))) {
+          try {
+            const run = assessment.recoveredRun;
+            filed.push(...(await closeRecoveredIssues(projectKey, taskId, run, repo, repoSession, now)));
+          } catch (err) {
+            recordTaskError(projectKey, taskId, err);
+          }
         }
       }
     }

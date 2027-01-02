@@ -287,6 +287,8 @@ test("buildFailureIssue: redacts secrets and embeds a fingerprint marker", () =>
       friendlyId: "run_first",
       error: { name: "HTTPError", message: "auth failed" },
     }),
+    // Bounds the streak, so its first run is known and named.
+    run({ taskIdentifier: "crew-rag-domo-scrape", status: "COMPLETED", createdAt: "2026-09-01T00:00:00Z" }),
   ];
   const assessment = assessTaskRuns("crew-rag-domo-scrape", runs);
   const issue = buildFailureIssue({ project: "watchdog", taskId: "crew-rag-domo-scrape", assessment });
@@ -409,8 +411,66 @@ test("below the cap, or with a success inside the 100, the count is exact", () =
   bounded[99]!.status = "COMPLETED";
 
   for (const runs of [failedRuns(99), bounded]) {
-    const { title, body } = issueFor(runs);
-    assert.equal(title, "minute-tick: 99 consecutive failures (watchdog)");
-    assert.ok(body.includes(runs[98]!.id));
+    assert.equal(issueFor(runs).title, "minute-tick: 99 consecutive failures (watchdog)");
   }
+  assert.ok(issueFor(bounded).body.includes(bounded[98]!.id));
+});
+
+// The window's edge and expired runs (#392).
+
+/** Runs of one task, newest first, one a minute, with these statuses. */
+function statuses(...list: string[]): RawRun[] {
+  return failedRuns(list.length).map((r, i) => ({ ...r, status: list[i]! }));
+}
+
+test("a streak no success bounds does not name a first failing run", () => {
+  const runs = statuses("FAILED", "FAILED", "FAILED");
+  const { title, body } = issueFor(runs);
+
+  assert.equal(title, "minute-tick: 3 consecutive failures (watchdog)");
+  assert.match(body, /First failing run:\*\* unknown/);
+  assert.ok(!body.includes(runs[2]!.id));
+});
+
+test("a streak a success bounds names its first failing run", () => {
+  const runs = statuses("FAILED", "FAILED", "COMPLETED");
+  const { body } = issueFor(runs);
+
+  assert.match(body, /First failing run \(this streak\)/);
+  assert.ok(body.includes(runs[1]!.id));
+});
+
+test("an expired run neither ends nor counts in a failure streak", () => {
+  for (const list of [
+    ["EXPIRED", "FAILED", "FAILED"],
+    ["FAILED", "EXPIRED", "FAILED"],
+    ["FAILED", "FAILED", "EXPIRED"],
+  ]) {
+    const assessment = assessTaskRuns("minute-tick", statuses(...list));
+    assert.equal(assessment.shouldFile, true, String(list));
+    assert.equal(assessment.consecutiveFailures, 2, String(list));
+  }
+  assert.equal(assessTaskRuns("minute-tick", statuses("FAILED", "EXPIRED", "COMPLETED")).shouldFile, false);
+});
+
+test("an expired run does not hide a success", () => {
+  const runs = statuses("EXPIRED", "COMPLETED", "FAILED", "FAILED");
+
+  assert.equal(assessTaskRuns("minute-tick", runs).recoveredRun?.id, runs[1]!.id);
+});
+
+test("only expired runs are neither failing nor recovered", () => {
+  const assessment = assessTaskRuns("minute-tick", statuses("EXPIRED", "EXPIRED"));
+
+  assert.equal(assessment.shouldFile, false);
+  assert.equal(assessment.recoveredRun, null);
+});
+
+test("expired runs at the edge of the window or of the 100 do not bound a streak", () => {
+  const { body } = issueFor(statuses("FAILED", "FAILED", "EXPIRED"));
+  assert.match(body, /First failing run:\*\* unknown/);
+
+  const runs = failedRuns(100);
+  runs[99]!.status = "EXPIRED";
+  assert.equal(issueFor(runs).title, "minute-tick: 99+ consecutive failures (watchdog)");
 });

@@ -25,7 +25,9 @@ import { fetchRunDetailForProject, fetchRunsForProject } from "../lib/failureAle
  * open and closed, are read once per sweep; a task whose newest failing run is
  * no later than the closing of its issue is not filed again. The run ends as
  * failed, after handling the rest, if a project's runs or a repo's issues
- * could not be read, and at once without a GitHub token. For the newest failing run
+ * could not be read, and at once without a GitHub token. Only issues opened by
+ * an owner, member or collaborator of the repo, or by the sweep's own account,
+ * count. Expired runs never ran, so streaks and recovery look past them. For the newest failing run
  * of a task about to be filed/commented, this also fetches that run's own
  * detail (`GET /api/v3/runs/{runId}`, via `fetchRunDetailForProject`) for its
  * real `error` — the list endpoint above never carries one, which is why
@@ -139,6 +141,9 @@ export const failureAlertReport = schedules.task({
   // Two sweeps at once can each file the same issue, and one can outlast the
   // 30 minutes. A run that fires meanwhile waits in the queue.
   queue: { concurrencyLimit: 1 },
+  // Under the cron's 30 minutes: a sweep still queued when the next one is due
+  // expires instead of piling up behind a slow one.
+  ttl: "25m",
   cron: {
     pattern: "*/30 * * * *",
     environments: ["PRODUCTION"],

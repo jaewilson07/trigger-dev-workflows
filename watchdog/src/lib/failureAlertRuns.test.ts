@@ -275,3 +275,15 @@ for (const status of ["FAILED", "CRASHED", "SYSTEM_FAILURE", "TIMED_OUT", "INTER
     assert.deepEqual((await list(fetchImpl)).map((r) => r.status), [status]);
   });
 }
+
+test("failures behind an expired run are listed and assessed", async () => {
+  const { fetchImpl } = fakeServer([
+    run("minute-tick", "EXPIRED", 0.5),
+    run("minute-tick", "FAILED", 30),
+    run("minute-tick", "FAILED", 31),
+  ]);
+
+  const runs = groupRunsByTask(await list(fetchImpl)).get("minute-tick") ?? [];
+
+  assert.equal(assessTaskRuns("minute-tick", runs).consecutiveFailures, 2);
+});

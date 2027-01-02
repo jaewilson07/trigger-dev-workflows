@@ -529,7 +529,12 @@ type HubIssue = {
   state: "open" | "closed";
   closed_at: string | null;
   pull_request?: object;
+  author_association: string;
+  user: { login: string };
 };
+
+/** The account whose token the sweep uses. */
+const SELF = "sweep-account";
 
 function hubIssue(number: number, taskId: string, overrides: Partial<HubIssue> & { project?: string } = {}): HubIssue {
   const { project = "watchdog", ...rest } = overrides;
@@ -539,6 +544,8 @@ function hubIssue(number: number, taskId: string, overrides: Partial<HubIssue> &
     body: `**Project:** ${project}\n\n<!-- trigger-failure:0123456789abcdef -->\n<!-- trigger-failure-task:${taskId} -->`,
     state: "open",
     closed_at: null,
+    author_association: "OWNER",
+    user: { login: SELF },
     ...rest,
   };
 }
@@ -555,6 +562,8 @@ function closedAt(number: number, taskId: string, at: string, overrides: Paramet
 function fakeGitHub(
   issuesByRepo: Record<string, HubIssue[]> = {},
   intercept: (method: string, url: URL) => Response | undefined = () => undefined,
+  /** What GitHub calls the sweep's own account on the issues it files. */
+  selfAssociation = "OWNER",
 ) {
   const repos = new Map(Object.entries(issuesByRepo));
   const comments: Array<{ repo: string; number: number; body: string; created_at: string }> = [];
@@ -582,6 +591,8 @@ function fakeGitHub(
     assert.equal(new Headers(init?.headers).get("Authorization"), `Bearer ${TOKEN}`);
     const intercepted = intercept(method, url);
     if (intercepted) return intercepted;
+
+    if (url.pathname === "/user") return Response.json({ login: SELF });
 
     if (url.pathname === "/search/issues") {
       const q = url.searchParams.get("q")!;
@@ -611,7 +622,15 @@ function fakeGitHub(
       );
     }
     if (method === "POST" && rest === "") {
-      const created: HubIssue = { number: nextNumber++, title: sent.title!, body: sent.body!, state: "open", closed_at: null };
+      const created: HubIssue = {
+        number: nextNumber++,
+        title: sent.title!,
+        body: sent.body!,
+        state: "open",
+        closed_at: null,
+        author_association: selfAssociation,
+        user: { login: SELF },
+      };
       issuesOf(repo!).push(created);
       return Response.json({ number: created.number, html_url: "https://example.invalid" }, { status: 201 });
     }
@@ -972,5 +991,205 @@ test("an issue closed in a sweep counts as closed for the rest of that sweep", a
   const result = await sweep(hub, { [EA]: succeeded("deliver-notion"), [IB]: failing("deliver-notion") });
 
   assert.deepEqual(actions(result), [`${EA} recovered`, `${IB} already-closed`]);
+  assert.deepEqual(hub.created(), []);
+});
+
+// Who may speak for the sweep, issues in the fallback repo, and missing run detail (#392).
+
+const SPACE_REPO = "jaewilson07/datacrew-space";
+const OUTSIDER = { user: { login: "passer-by" }, author_association: "NONE" };
+const LATE = "2027-01-01T18:00:00Z";
+
+/** The owning repo can be read but refuses every write. */
+const readOnlyDomo = (method: string, url: URL): Response | undefined =>
+  method !== "GET" && url.href.includes(DOMO_REPO) ? new Response("read only", { status: 403 }) : undefined;
+
+test("a recovered task closes the issue filed in the fallback repo when the owner only refuses writes", async () => {
+  const hub = fakeGitHub({}, readOnlyDomo);
+  await sweep(hub, { watchdog: failing("crew-rag-domo-scrape") });
+
+  const result = await sweep(hub, { watchdog: succeeded("crew-rag-domo-scrape") });
+
+  assert.deepEqual(actions(result), ["watchdog recovered"]);
+  assert.deepEqual(hub.issuesOf(DEFAULT_REPO).map((i) => i.state), ["closed"]);
+});
+
+test("a recovered task closes its issues in the owning repo and in the fallback repo", async () => {
+  const hub = fakeGitHub({
+    [DOMO_REPO]: [hubIssue(1, "crew-rag-domo-scrape")],
+    [DEFAULT_REPO]: [hubIssue(2, "crew-rag-domo-scrape"), hubIssue(3, "crew-rag-domo-scrape", { project: "indb-blues" })],
+  });
+
+  await sweep(hub, { watchdog: succeeded("crew-rag-domo-scrape") });
+
+  assert.deepEqual(hub.issuesOf(DOMO_REPO).map((i) => i.state), ["closed"]);
+  assert.deepEqual(hub.issuesOf(DEFAULT_REPO).map((i) => i.state), ["closed", "open"]);
+});
+
+test("a refused close in the owning repo is recorded, and the fallback repo is still closed", async () => {
+  const hub = fakeGitHub(
+    { [DOMO_REPO]: [hubIssue(1, "crew-rag-domo-scrape")], [DEFAULT_REPO]: [hubIssue(2, "crew-rag-domo-scrape")] },
+    readOnlyDomo,
+  );
+
+  const result = await sweep(hub, { watchdog: succeeded("crew-rag-domo-scrape") });
+
+  assert.equal(result.errors.length, 1);
+  assert.match(result.errors[0]!, /watchdog\/crew-rag-domo-scrape: .*403/);
+  assert.deepEqual(hub.issuesOf(DEFAULT_REPO).map((i) => i.state), ["closed"]);
+});
+
+test("an unreadable owning repo does not keep the fallback repo's issue open", async () => {
+  const hub = fakeGitHub({ [DEFAULT_REPO]: [hubIssue(1, "crew-rag-domo-scrape")] }, (_method, url) =>
+    url.href.includes(DOMO_REPO) ? new Response("boom", { status: 500 }) : undefined,
+  );
+
+  await rejectsNaming(sweep(hub, { watchdog: succeeded("crew-rag-domo-scrape") }), DOMO_REPO);
+
+  assert.deepEqual(hub.issuesOf(DEFAULT_REPO).map((i) => i.state), ["closed"]);
+});
+
+test("recovery in the fallback repo adds no read per task", async () => {
+  async function readsFor(taskIds: string[]): Promise<number> {
+    const hub = fakeGitHub();
+    await sweep(hub, { watchdog: taskIds.flatMap(succeeded) });
+    return hub.reads();
+  }
+
+  const one = await readsFor(["domo-docs-report"]);
+  assert.equal(one, 2);
+  assert.equal(await readsFor(["domo-docs-report", "domo-community-journal", "slack-community-journal"]), one);
+});
+
+/** A sweep whose run detail cannot be fetched, or answers `error`. */
+function sweepWithDetail(hub: ReturnType<typeof fakeGitHub>, runs: Record<string, RawRun[]>, error: string | null) {
+  return runFailureAlertSweep({
+    now: SWEEP_NOW,
+    resolveGhToken: async () => TOKEN,
+    fetchRunDetail: async () => {
+      if (error === null) throw new Error("detail answered 500");
+      return { error: { name: "Error", message: error } };
+    },
+    fetchRuns: async (projectKey) => runs[projectKey] ?? [],
+    makeClient: hub.makeClient,
+  });
+}
+
+const RUNS = { watchdog: failing("daily-report") };
+
+test("with run detail unavailable, the task's open issue takes the failure", async () => {
+  const hub = fakeGitHub();
+  await sweepWithDetail(hub, RUNS, "disk full");
+
+  const result = await sweepWithDetail(hub, RUNS, null);
+
+  assert.deepEqual(actions(result), ["watchdog commented"]);
+  assert.equal(hub.created().length, 1);
+});
+
+test("with run detail unavailable, an open issue in the fallback repo takes the failure", async () => {
+  const hub = fakeGitHub({ [DEFAULT_REPO]: [hubIssue(1, "crew-rag-domo-scrape")] });
+
+  const result = await sweepWithDetail(hub, { watchdog: failing("crew-rag-domo-scrape") }, null);
+
+  assert.deepEqual(actions(result), ["watchdog commented"]);
+  assert.deepEqual(hub.created(), []);
+});
+
+test("with run detail unavailable, a closed issue or another project's does not take the failure", async () => {
+  const hub = fakeGitHub({
+    [DEFAULT_REPO]: [
+      closedAt(1, "daily-report", "2026-12-01T00:00:00Z"),
+      hubIssue(2, "daily-report", { project: "indb-blues" }),
+    ],
+  });
+
+  await sweepWithDetail(hub, RUNS, null);
+
+  assert.equal(hub.created().length, 1);
+  assert.deepEqual(hub.comments, []);
+});
+
+test("with run detail available, a different error of the same task gets its own issue", async () => {
+  const hub = fakeGitHub();
+  await sweepWithDetail(hub, RUNS, "disk full");
+
+  await sweepWithDetail(hub, RUNS, "token expired");
+
+  assert.equal(hub.created().length, 2);
+});
+
+for (const author_association of ["NONE", "CONTRIBUTOR", "FIRST_TIMER", "FIRST_TIME_CONTRIBUTOR", "MANNEQUIN"]) {
+  test(`a closed issue from a ${author_association} account does not suppress`, async () => {
+    const hub = fakeGitHub({
+      [DEFAULT_REPO]: [closedAt(1, "daily-report", LATE, { ...OUTSIDER, author_association })],
+    });
+
+    await sweep(hub, RUNS);
+
+    assert.equal(hub.created().length, 1);
+  });
+}
+
+for (const author_association of ["OWNER", "MEMBER", "COLLABORATOR"]) {
+  test(`a closed issue from another ${author_association} account suppresses`, async () => {
+    const hub = fakeGitHub({
+      [DEFAULT_REPO]: [closedAt(1, "daily-report", LATE, { user: { login: "teammate" }, author_association })],
+    });
+
+    await sweep(hub, RUNS);
+
+    assert.deepEqual(hub.created(), []);
+  });
+}
+
+test("an outsider's open issue is not commented on, does not absorb and is not closed", async () => {
+  // The fingerprint this failure would have, taken from an issue the sweep files.
+  const model = fakeGitHub();
+  await sweep(model, RUNS);
+  const copied = { ...model.issuesOf(DEFAULT_REPO)[0]!, ...OUTSIDER, number: 1 };
+
+  for (const detailAvailable of [true, false]) {
+    const hub = fakeGitHub({ [DEFAULT_REPO]: [{ ...copied }] });
+    await (detailAvailable ? sweep(hub, RUNS) : sweepWithDetail(hub, RUNS, null));
+    assert.equal(hub.created().length, 1, `detail available: ${detailAvailable}`);
+    assert.deepEqual(hub.comments, []);
+  }
+
+  const hub = fakeGitHub({ [DEFAULT_REPO]: [{ ...copied }] });
+  await sweep(hub, { watchdog: succeeded("daily-report") });
+  assert.deepEqual(hub.issuesOf(DEFAULT_REPO).map((i) => i.state), ["open"]);
+  assert.deepEqual(hub.comments, []);
+});
+
+test("the sweep's own issues count even where GitHub calls its account an outsider", async () => {
+  const hub = fakeGitHub({}, undefined, "NONE");
+  await sweep(hub, RUNS);
+
+  const result = await sweep(hub, RUNS);
+
+  assert.deepEqual(actions(result), ["watchdog commented"]);
+  assert.equal(hub.created().length, 1);
+});
+
+test("the sweep asks who it is only when an outsider's marked issue needs it", async () => {
+  const asked = (hub: ReturnType<typeof fakeGitHub>) => hub.requests.filter((r) => r.url.pathname === "/user").length;
+
+  const clean = fakeGitHub({ [DEFAULT_REPO]: [hubIssue(1, "other"), hubIssue(2, "x", { ...OUTSIDER, body: "hi" })] });
+  await sweep(clean, RUNS);
+  assert.equal(asked(clean), 0);
+
+  const marked = fakeGitHub({ [DEFAULT_REPO]: [hubIssue(1, "other", OUTSIDER), hubIssue(2, "more", OUTSIDER)] });
+  await sweep(marked, { watchdog: [...failing("one"), ...failing("two")] });
+  assert.equal(asked(marked), 1);
+});
+
+test("if the sweep cannot learn who it is, it files nothing there and fails", async () => {
+  const hub = fakeGitHub({ [DEFAULT_REPO]: [hubIssue(1, "other", OUTSIDER)] }, (_method, url) =>
+    url.pathname === "/user" ? new Response("no", { status: 500 }) : undefined,
+  );
+
+  await rejectsNaming(sweep(hub, RUNS), DEFAULT_REPO);
+
   assert.deepEqual(hub.created(), []);
 });
