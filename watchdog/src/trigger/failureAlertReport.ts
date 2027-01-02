@@ -11,10 +11,11 @@ import { fetchRunDetailForProject, fetchRunsForProject } from "../lib/failureAle
  * weeks) with no alert ever firing — every one of them built, deployed, and
  * scheduled successfully, so nothing short of reading the database directly
  * would have caught them. This task closes that gap: every 30 minutes, it
- * queries the Trigger.dev management API (same endpoint
- * `scripts/trigger-deadman.mjs` already uses) for runs across all three
- * projects it watches (`../lib/failureRepoMap.ts`'s `MONITORED_PROJECTS`),
- * and files (or comments on) a GitHub issue for any task with >=2
+ * queries the Trigger.dev management API for the runs of the projects it
+ * watches (`../lib/failureRepoMap.ts`'s `MONITORED_PROJECTS`) — for each task
+ * with a failed run in the last 7 days or any run in the last hour, that
+ * task's newest 100 runs (`../lib/failureAlertRuns.ts`) — and files (or
+ * comments on) a GitHub issue for any task with >=2
  * consecutive failures, or that has >=2 terminal runs on its current deploy
  * version and has never succeeded on any of them (a single failure — the
  * only terminal run so far on a fresh deploy — is never enough on its own;

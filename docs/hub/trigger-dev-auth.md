@@ -205,7 +205,10 @@ Plus headers `x-trigger-jwt` and `x-trigger-jwt-claims` — a 1-hour public JWT 
 
 Related endpoints:
 - `POST /api/v1/tasks/batch` — batch trigger (`api.v1.tasks.batch.ts`)
-- `GET /api/v1/runs?limit=N` — list runs (`api.v1.runs.ts`)
+- `GET /api/v1/runs` — list runs (`api.v1.runs.ts`). Newest first, 25 by default. It takes
+  `page[size]` (at most 100), `page[after]` (from `pagination.next`), `filter[status]`,
+  `filter[taskIdentifier]` and `filter[createdAt][from]`. It ignores parameters it does not
+  know, `limit` and `after` included (confirmed live 2027-01-02, #244)
 - `GET /api/v3/runs/{runId}` — retrieve a run
 - `POST /api/v2/runs/{runId}/cancel` — cancel (note: **v2**, not v1; v1 404s)
 - `GET /api/v1/whoami` — identity check (PAT-oriented)
@@ -302,7 +305,7 @@ Read-only probes against the live instance, `2026-08-03`:
 
 | Check | Result |
 |---|---|
-| `GET /api/v1/runs?limit=1` with no auth | `401` |
+| `GET /api/v1/runs?limit=1` with no auth (`limit` is ignored, as in the next two rows) | `401` |
 | `GET /api/v1/runs?limit=1` with `tr_prod_...` | `200` |
 | Same via `https://triggers.datacrew.space` | `200` (no Access redirect) |
 | `POST /api/v1/tasks/__does-not-exist__/trigger` | `200`, created `run_cmse6v76f00084ilac3k4rov9` |
