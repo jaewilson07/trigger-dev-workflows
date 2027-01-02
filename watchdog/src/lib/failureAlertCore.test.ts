@@ -365,3 +365,52 @@ test("shouldThrottleComment: commented 25h ago -> not throttled", () => {
   const lastComment = new Date("2026-09-25T10:00:00Z");
   assert.equal(shouldThrottleComment(lastComment, now), false);
 });
+
+// The 100-run cap (#391).
+
+/** `count` runs of one task, newest first, all `FAILED`. */
+function failedRuns(count: number): RawRun[] {
+  return Array.from({ length: count }, (_, i) => ({
+    id: `run_capped_${i}`,
+    taskIdentifier: "minute-tick",
+    status: "FAILED",
+    createdAt: new Date(Date.parse("2027-01-02T12:00:00Z") - i * 60_000).toISOString(),
+    version: "v1",
+  }));
+}
+
+function issueFor(runs: RawRun[]) {
+  const assessment = assessTaskRuns("minute-tick", runs);
+  const ctx = { project: "watchdog", taskId: "minute-tick", assessment };
+  return { ...buildFailureIssue(ctx), comment: buildFailureComment(ctx) };
+}
+
+test("at the 100-run cap the title says 100+ and no first failing run is claimed", () => {
+  const runs = failedRuns(100);
+  const { title, body, comment } = issueFor(runs);
+
+  assert.equal(title, "minute-tick: 100+ consecutive failures (watchdog)");
+  assert.match(body, /^100\+ consecutive failures\.$/m);
+  assert.match(comment, /100\+ consecutive failures/);
+  assert.doesNotMatch(body, /First failing run \(this streak\)/);
+  assert.ok(!body.includes(runs[99]!.id));
+  assert.match(body, /First failing run:\*\* unknown/);
+});
+
+test("a run still executing at the cap leaves 99+", () => {
+  const runs = failedRuns(100);
+  runs[0]!.status = "EXECUTING";
+
+  assert.equal(issueFor(runs).title, "minute-tick: 99+ consecutive failures (watchdog)");
+});
+
+test("below the cap, or with a success inside the 100, the count is exact", () => {
+  const bounded = failedRuns(100);
+  bounded[99]!.status = "COMPLETED";
+
+  for (const runs of [failedRuns(99), bounded]) {
+    const { title, body } = issueFor(runs);
+    assert.equal(title, "minute-tick: 99 consecutive failures (watchdog)");
+    assert.ok(body.includes(runs[98]!.id));
+  }
+});

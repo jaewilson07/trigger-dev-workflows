@@ -23,6 +23,9 @@ export type RawRun = {
   error?: unknown;
 };
 
+/** How many of one task's runs are read, newest first: one page of the list. */
+export const TASK_RUNS_CAP = 100;
+
 /** Statuses that mean "this run finished cleanly." */
 const SUCCESS_STATUSES = new Set(["COMPLETED", "COMPLETED_SUCCESSFULLY"]);
 
@@ -91,6 +94,9 @@ export type TaskAssessment = {
   shouldFile: boolean;
   reason: FailureReason | null;
   consecutiveFailures: number;
+  /** The list was full and every terminal run in it failed, so the streak may
+   * be longer than `consecutiveFailures` and its first run is unknown. */
+  streakCapped: boolean;
   /** The leading run(s) that are failures, newest first. Empty when the most
    * recent terminal run succeeded. */
   streak: RawRun[];
@@ -118,6 +124,7 @@ export function assessTaskRuns(taskId: string, runsNewestFirst: RawRun[]): TaskA
       shouldFile: false,
       reason: null,
       consecutiveFailures: 0,
+      streakCapped: false,
       streak: [],
       latestVersion: null,
       recoveredRun: null,
@@ -149,6 +156,7 @@ export function assessTaskRuns(taskId: string, runsNewestFirst: RawRun[]): TaskA
     shouldFile: reason !== null,
     reason,
     consecutiveFailures,
+    streakCapped: runsNewestFirst.length >= TASK_RUNS_CAP && consecutiveFailures === terminal.length,
     streak,
     latestVersion,
     recoveredRun,
@@ -202,6 +210,10 @@ export type BuiltFailureIssue = {
 const DASHBOARD_BASE_URL = "https://triggers.datacrew.space";
 const DEFAULT_ISSUE_REPO_NOTE = "jaewilson07/trigger-dev-workflows";
 
+function failureCount(assessment: TaskAssessment): string {
+  return `${assessment.consecutiveFailures}${assessment.streakCapped ? "+" : ""}`;
+}
+
 function runLink(run: RawRun): string {
   const friendly = run.friendlyId ?? run.id;
   // NOTE: the exact per-run deep-link route on the self-hosted dashboard is
@@ -243,12 +255,12 @@ export function buildFailureIssue(ctx: FailureContext): BuiltFailureIssue {
   const reasonLine =
     assessment.reason === "never-succeeded-on-version"
       ? `Has never succeeded on version \`${assessment.latestVersion ?? "unknown"}\`.`
-      : `${assessment.consecutiveFailures} consecutive failures.`;
+      : `${failureCount(assessment)} consecutive failures.`;
 
   const title =
     assessment.reason === "never-succeeded-on-version"
       ? `${taskId}: never succeeded on version ${assessment.latestVersion ?? "unknown"} (${project})`
-      : `${taskId}: ${assessment.consecutiveFailures} consecutive failures (${project})`;
+      : `${taskId}: ${failureCount(assessment)} consecutive failures (${project})`;
 
   const stackExcerpt = (() => {
     const err = latestRun.error;
@@ -266,7 +278,9 @@ export function buildFailureIssue(ctx: FailureContext): BuiltFailureIssue {
     `**Source:** ${sourcePath ? `\`${sourcePath}\`` : "not indexed — search the project for this task id"}`,
     "",
     reasonLine,
-    `**First failing run (this streak):** ${runLink(firstRun)} at ${firstRun.createdAt}`,
+    assessment.streakCapped
+      ? `**First failing run:** unknown — only the newest ${TASK_RUNS_CAP} runs are read, and none of them succeeded.`
+      : `**First failing run (this streak):** ${runLink(firstRun)} at ${firstRun.createdAt}`,
     `**Last failing run:** ${runLink(latestRun)} at ${latestRun.createdAt}`,
     "",
     `**Error (${rawError.name}):**`,
@@ -314,7 +328,7 @@ export function buildFailureComment(ctx: FailureContext): string {
   const headline =
     assessment.reason === "never-succeeded-on-version"
       ? `Another failure on \`${taskId}\`: has never succeeded on version \`${assessment.latestVersion ?? "unknown"}\`.`
-      : `Another failure on \`${taskId}\`: ${assessment.consecutiveFailures} consecutive failures.`;
+      : `Another failure on \`${taskId}\`: ${failureCount(assessment)} consecutive failures.`;
 
   return [
     headline,

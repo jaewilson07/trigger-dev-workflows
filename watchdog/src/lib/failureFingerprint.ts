@@ -11,7 +11,7 @@
  * mechanism, it's a dedup mechanism.
  *
  * The fingerprint is embedded verbatim as a hidden HTML comment marker in
- * the issue body (`<!-- trigger-failure:FINGERPRINT -->`) and searched for
+ * the issue body (`<!-- trigger-failure:FINGERPRINT -->`) and looked for
  * on subsequent runs — see `failureAlertReporter.ts`.
  */
 
@@ -74,7 +74,7 @@ export function extractFingerprintMarker(body: string): string | null {
  * issue once the task's newest run succeeds) can find every open issue a
  * task has ever filed regardless of which distinct error each one was
  * fingerprinted for. Issues filed before this marker existed have no task
- * marker — `failureAlertReporter.ts`'s `findOpenByTask` falls back to
+ * marker — `failureAlertReporter.ts` falls back to
  * matching the (older) `trigger-failure:` marker plus the title's
  * `${taskId}: ` prefix for those.
  */

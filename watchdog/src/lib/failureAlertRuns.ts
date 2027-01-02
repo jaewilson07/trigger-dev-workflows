@@ -9,13 +9,13 @@
  * `fetch` come from the caller (`failureAlertFetch.ts`).
  */
 
-import type { RawRun } from "./failureAlertCore.js";
+import { TASK_RUNS_CAP, type RawRun } from "./failureAlertCore.js";
 
 /** The failing statuses the server's filter accepts. It answers 400 to
  * `COMPLETED_WITH_ERRORS` and to unknown names; those are only seen through
  * the last-hour list. */
 const FAILED_STATUSES = ["FAILED", "CRASHED", "SYSTEM_FAILURE", "TIMED_OUT", "INTERRUPTED"];
-const PAGE_SIZE = 100;
+const PAGE_SIZE = TASK_RUNS_CAP;
 const MAX_PAGES = 60;
 const RECENT_MS = 3_600_000;
 const REQUEST_TIMEOUT_MS = 30_000;

@@ -1,6 +1,6 @@
 import { schedules, logger, tags } from "@trigger.dev/sdk";
 import { getSecret } from "@datacrew/trigger-shared";
-import { runFailureAlertSweep } from "../lib/failureAlertReporter.js";
+import { runFailureAlertSweep, SweepIncompleteError, type SweepResult } from "../lib/failureAlertReporter.js";
 import { fetchRunDetailForProject, fetchRunsForProject } from "../lib/failureAlertFetch.js";
 
 /**
@@ -21,7 +21,11 @@ import { fetchRunDetailForProject, fetchRunsForProject } from "../lib/failureAle
  * only terminal run so far on a fresh deploy — is never enough on its own;
  * jaewilson07/trigger-dev-workflows#219-228 was this exact bug on the first
  * live run). When a task's newest run instead succeeds, any open issue it
- * filed gets a "recovered" comment and is closed. For the newest failing run
+ * filed gets a "recovered" comment and is closed. Each target repo's issues,
+ * open and closed, are read once per sweep; a task whose newest failing run is
+ * no later than the closing of its issue is not filed again. The run ends as
+ * failed, after handling the rest, if a project's runs or a repo's issues
+ * could not be read. For the newest failing run
  * of a task about to be filed/commented, this also fetches that run's own
  * detail (`GET /api/v3/runs/{runId}`, via `fetchRunDetailForProject`) for its
  * real `error` — the list endpoint above never carries one, which is why
@@ -47,9 +51,8 @@ import { fetchRunDetailForProject, fetchRunsForProject } from "../lib/failureAle
  * issues (the hidden `<!-- trigger-failure:FP -->` and
  * `<!-- trigger-failure-task:TASKID -->` markers) — no local files, so this
  * is resumable/idempotent by construction: a container restart mid-sweep
- * just repeats the same fingerprint/task search on next run, and a
- * recovery-close that already happened is invisible to the next sweep's
- * `state:open` search.
+ * just reads the same issues on the next run, and an issue a recovery
+ * already closed is no longer matched as open.
  */
 
 type SchedulePayload = {
@@ -96,12 +99,24 @@ async function runFailureAlertReport(payload: SchedulePayload): Promise<{
     timezone: payload.timezone,
   });
 
-  const result = await runFailureAlertSweep({
-    resolveGhToken,
-    fetchRuns: fetchRunsForProject,
-    fetchRunDetail: fetchRunDetailForProject,
-  });
+  let result: SweepResult;
+  try {
+    result = await runFailureAlertSweep({
+      resolveGhToken,
+      fetchRuns: fetchRunsForProject,
+      fetchRunDetail: fetchRunDetailForProject,
+    });
+  } catch (error) {
+    // Log what was done, then let the run fail.
+    if (error instanceof SweepIncompleteError) logSweepResult(error.result);
+    throw error;
+  }
+  logSweepResult(result);
 
+  return { filedCount: result.filed.length, errorCount: result.errors.length };
+}
+
+function logSweepResult(result: SweepResult): void {
   for (const filed of result.filed) {
     logger.info(`failure-alert-report: ${filed.action} issue for ${filed.project}/${filed.taskId}`, {
       repo: filed.repo,
@@ -117,8 +132,6 @@ async function runFailureAlertReport(payload: SchedulePayload): Promise<{
     filedCount: result.filed.length,
     errorCount: result.errors.length,
   });
-
-  return { filedCount: result.filed.length, errorCount: result.errors.length };
 }
 
 export const failureAlertReport = schedules.task({

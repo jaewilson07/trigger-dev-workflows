@@ -23,14 +23,27 @@ import {
   buildRecoveryComment,
   groupRunsByTask,
   shouldThrottleComment,
+  type FailureContext,
   type RawRun,
   type RunErrorFetchResult,
   type TaskAssessment,
 } from "./failureAlertCore.js";
 import { DEFAULT_OWNING_REPO, getOwningRepo, MONITORED_PROJECTS } from "./failureRepoMap.js";
-import { buildTaskMarker, extractFingerprintMarker } from "./failureFingerprint.js";
+import {
+  buildFingerprintMarker,
+  buildTaskMarker,
+  extractFingerprintMarker,
+  extractTaskMarker,
+} from "./failureFingerprint.js";
+import { redactSecrets } from "./redactSecrets.js";
 
 const GITHUB_API_BASE_URL = "https://api.github.com";
+const PAGE_SIZE = 100;
+/** 10,000 issues and pull requests, or comments of one day, per repo. */
+const MAX_PAGES = 100;
+const REQUEST_TIMEOUT_MS = 30_000;
+const LIST_DEADLINE_MS = 5 * 60_000;
+const COMMENT_THROTTLE_MS = 24 * 3_600_000;
 
 /**
  * Raised when a GitHub API call returns 403/404 — the signal to fall back
@@ -46,31 +59,66 @@ export class GitHubAccessError extends Error {
   }
 }
 
+/** A GitHub call that did not answer, was rate limited, or whose list could
+ * not be read in full. Not a reason to file in another repo. */
+export class GitHubRequestError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GitHubRequestError";
+  }
+}
+
+/** A repo's issues or comments could not be read, so nothing is filed there. */
+export class RepoUnreadError extends Error {
+  repo: string;
+  constructor(repo: string, what: string, cause: unknown) {
+    super(`${repo}: failed to read ${what} — ${cause instanceof Error ? cause.message : String(cause)}`);
+    this.name = "RepoUnreadError";
+    this.repo = repo;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // GitHub issue client
 // ---------------------------------------------------------------------------
 
 export type GitHubIssueRef = { number: number; html_url: string };
 
+export type RepoIssue = GitHubIssueRef & {
+  title: string;
+  body: string;
+  state: "open" | "closed";
+  /** `null` while open, including after a reopen. */
+  closedAt: Date | null;
+};
+
 export type GitHubIssueClient = {
-  /** Search OPEN issues in this client's repo for the hidden fingerprint marker. */
-  findByFingerprint(fingerprint: string): Promise<GitHubIssueRef | null>;
+  /** Every issue of this client's repo, open and closed, without pull
+   * requests. Throws rather than return a shorter list. */
+  listIssues(): Promise<RepoIssue[]>;
+  /** Issue number -> time of its newest comment, for comments since `since`.
+   * Throws rather than return a shorter list. */
+  listCommentTimes(since: Date): Promise<Map<number, Date>>;
   createIssue(title: string, body: string, labels: string[]): Promise<GitHubIssueRef>;
   commentOnIssue(issueNumber: number, body: string): Promise<void>;
-  /** `null` when the issue has no comments yet. */
-  getLastCommentAt(issueNumber: number): Promise<Date | null>;
-  /**
-   * Every OPEN issue this client's repo has that `taskId` filed — by the
-   * hidden `trigger-failure-task:` marker, falling back (for an issue filed
-   * before that marker existed) to the older `trigger-failure:` marker plus
-   * the `${taskId}: ` title prefix. Used only for recovery
-   * (`closeRecoveredIssues`) — never returns an issue lacking a
-   * `trigger-failure` marker of some kind.
-   */
-  findOpenByTask(taskId: string): Promise<GitHubIssueRef[]>;
   /** Close an issue as resolved (`state_reason: "completed"`). */
   closeIssue(issueNumber: number): Promise<void>;
 };
+
+type IssueListItem = GitHubIssueRef & {
+  title: string;
+  body: string | null;
+  state: "open" | "closed";
+  closed_at: string | null;
+  pull_request?: unknown;
+};
+
+/** A 403 is also how GitHub says "slow down". */
+async function isRateLimit(res: Response): Promise<boolean> {
+  if (res.status !== 403) return false;
+  if (res.headers.has("retry-after") || res.headers.get("x-ratelimit-remaining") === "0") return true;
+  return /rate limit/i.test(await res.clone().text());
+}
 
 /**
  * `repo` is fixed per client instance (unlike `vendorDocsIngest.ts`'s
@@ -89,42 +137,100 @@ export function createGitHubIssueClient(
     "User-Agent": "trigger-dev-workflows-failure-alert",
   };
 
-  async function request(path: string, init?: RequestInit): Promise<Response> {
-    const res = await fetchImpl(`${GITHUB_API_BASE_URL}${path}`, {
-      ...init,
-      headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
-    });
+  async function request(url: string, init?: RequestInit, deadline?: AbortSignal): Promise<Response> {
+    const path = url.startsWith(GITHUB_API_BASE_URL) ? url.slice(GITHUB_API_BASE_URL.length) : url;
+    const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    let res: Response;
+    let rateLimited: boolean;
+    try {
+      res = await fetchImpl(url, {
+        ...init,
+        headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
+        signal: deadline ? AbortSignal.any([deadline, timeout]) : timeout,
+      });
+      rateLimited = await isRateLimit(res);
+    } catch (err) {
+      // By name only: these messages can quote the Authorization header.
+      throw new GitHubRequestError(
+        `GitHub API ${path} failed with ${err instanceof Error ? err.name : typeof err} (no response)`,
+      );
+    }
+    if (rateLimited) throw new GitHubRequestError(`GitHub API ${path} -> ${res.status} (rate limit)`);
     if (res.status === 403 || res.status === 404) {
       throw new GitHubAccessError(`GitHub API ${path} -> ${res.status}`, res.status);
     }
     return res;
   }
 
-  /** Shared by every search-based lookup below — one request, one error
-   * message, one JSON shape. */
-  async function searchIssues(q: string): Promise<GitHubIssueRef[]> {
-    const res = await request(`/search/issues?q=${encodeURIComponent(q)}`);
-    if (!res.ok) {
-      throw new Error(`GitHub issue search failed: ${res.status} ${await res.text()}`);
+  /** Every page of a list, by the `Link` header: GitHub pages these by cursor. */
+  async function readAllPages<T>(path: string): Promise<T[]> {
+    const deadline = AbortSignal.timeout(LIST_DEADLINE_MS);
+    const items: T[] = [];
+    const seen = new Set<string>();
+    let url = `${GITHUB_API_BASE_URL}${path}`;
+    for (let page = 0; page < MAX_PAGES; page++) {
+      seen.add(url);
+      const res = await request(url, undefined, deadline);
+      const fail = (what: string): GitHubRequestError =>
+        new GitHubRequestError(`GitHub API ${path} -> ${res.status}: ${what}`);
+      if (res.status !== 200) throw fail("request refused");
+      let data: unknown;
+      try {
+        data = await res.json();
+      } catch (err) {
+        throw fail(`unreadable answer (${err instanceof Error ? err.name : typeof err})`);
+      }
+      if (!Array.isArray(data)) throw fail("no list in the answer");
+      items.push(...(data as T[]));
+
+      const next = /<([^>]*)>;\s*rel="next"/.exec(res.headers.get("link") ?? "")?.[1];
+      if (!next) return items;
+      if (!next.startsWith(`${GITHUB_API_BASE_URL}/`)) throw fail("next page on another host");
+      if (seen.has(next)) throw fail("repeated next page");
+      url = next;
     }
-    const data = (await res.json()) as { items: SearchIssueItem[] };
-    return data.items;
+    throw new GitHubRequestError(`GitHub API ${path}: more than ${MAX_PAGES} pages`);
+  }
+
+  async function write(method: string, path: string, body: unknown): Promise<Response> {
+    return request(`${GITHUB_API_BASE_URL}${path}`, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
   }
 
   return {
-    async findByFingerprint(fingerprint) {
-      const q = fingerprintSearchQuery(repo, fingerprint);
-      const items = await searchIssues(q);
-      return items[0] ?? null;
+    async listIssues() {
+      // Oldest first, so an issue opened while paging lands at the end. No
+      // `since`: an open issue may not have been updated for a long time. No
+      // label filter: labels get changed by hand, and `createIssue` may file
+      // without any.
+      const items = await readAllPages<IssueListItem>(
+        `/repos/${repo}/issues?state=all&sort=created&direction=asc&per_page=${PAGE_SIZE}`,
+      );
+      return items
+        .filter((i) => !i.pull_request)
+        .map((i) => ({
+          number: i.number,
+          html_url: i.html_url,
+          title: i.title,
+          body: i.body ?? "",
+          state: i.state,
+          closedAt: i.closed_at ? new Date(i.closed_at) : null,
+        }));
+    },
+
+    async listCommentTimes(since) {
+      const comments = await readAllPages<{ created_at: string; issue_url: string }>(
+        recentCommentsPath(repo, since),
+      );
+      return newestCommentByIssue(comments);
     },
 
     async createIssue(title, body, labels) {
-      const attempt = async (withLabels: boolean): Promise<Response> =>
-        request(`/repos/${repo}/issues`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(withLabels ? { title, body, labels } : { title, body }),
-        });
+      const attempt = (withLabels: boolean): Promise<Response> =>
+        write("POST", `/repos/${repo}/issues`, withLabels ? { title, body, labels } : { title, body });
 
       let res = await attempt(true);
       if (!res.ok && res.status === 422) {
@@ -140,37 +246,16 @@ export function createGitHubIssueClient(
     },
 
     async commentOnIssue(issueNumber, body) {
-      const res = await request(`/repos/${repo}/issues/${issueNumber}/comments`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ body }),
-      });
+      const res = await write("POST", `/repos/${repo}/issues/${issueNumber}/comments`, { body });
       if (!res.ok) {
         throw new Error(`GitHub issue comment failed: ${res.status} ${await res.text()}`);
       }
     },
 
-    async getLastCommentAt(issueNumber) {
-      const res = await request(recentCommentsPath(repo, issueNumber));
-      if (!res.ok) {
-        throw new Error(`GitHub issue comments list failed: ${res.status} ${await res.text()}`);
-      }
-      return newestCommentAt((await res.json()) as Array<{ created_at: string }>);
-    },
-
-    async findOpenByTask(taskId) {
-      const byMarker = keepExactTaskMatches(await searchIssues(taskMarkerSearchQuery(repo, taskId)), taskId, "marker");
-      if (byMarker.length > 0) return byMarker;
-      // Legacy fallback: an issue filed before the task marker existed has
-      // only the fingerprint marker plus the old `${taskId}: ` title prefix.
-      return keepExactTaskMatches(await searchIssues(legacyTaskSearchQuery(repo, taskId)), taskId, "legacy");
-    },
-
     async closeIssue(issueNumber) {
-      const res = await request(`/repos/${repo}/issues/${issueNumber}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ state: "closed", state_reason: "completed" }),
+      const res = await write("PATCH", `/repos/${repo}/issues/${issueNumber}`, {
+        state: "closed",
+        state_reason: "completed",
       });
       if (!res.ok) {
         throw new Error(`GitHub issue close failed: ${res.status} ${await res.text()}`);
@@ -180,49 +265,40 @@ export function createGitHubIssueClient(
 }
 
 // ---------------------------------------------------------------------------
-// Search query builders — pure, so `failureAlertReporter.test.ts` can drive
-// them directly without a network call. `in:body` restricts each search to
-// the hidden marker/title fields the query names, matching
-// `findByFingerprint`'s existing convention (search the substring inside the
-// HTML comment, not the comment syntax itself).
+// Matching, in memory — pure, so `failureAlertReporter.test.ts` can drive it
+// without a network call.
 // ---------------------------------------------------------------------------
 
-export function fingerprintSearchQuery(repo: string, fingerprint: string): string {
-  return `repo:${repo} type:issue state:open in:body "trigger-failure:${fingerprint}"`;
-}
-
 /**
- * The issue-comments endpoint ignores `sort`/`direction` and lists oldest
- * first, so asking for one comment returns the FIRST one and the 24h throttle
- * never engaged (#221 was commented on every 30 minutes). Ask only for
- * comments from the throttle window; if there are none, nothing is recent.
+ * One list of a repo's recent comments, for every issue at once. The endpoint
+ * lists oldest first unless told otherwise, so asking for one comment returned
+ * the FIRST one and the 24h throttle never engaged (#221 was commented on every
+ * 30 minutes): read every comment of the throttle window instead.
  */
-export function recentCommentsPath(repo: string, issueNumber: number, now: Date = new Date()): string {
-  const since = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
-  return `/repos/${repo}/issues/${issueNumber}/comments?per_page=100&since=${encodeURIComponent(since)}`;
+export function recentCommentsPath(repo: string, since: Date): string {
+  return `/repos/${repo}/issues/comments?per_page=${PAGE_SIZE}&since=${encodeURIComponent(since.toISOString())}`;
 }
 
-export function newestCommentAt(comments: Array<{ created_at: string }>): Date | null {
-  let newest: Date | null = null;
+export function newestCommentByIssue(comments: Array<{ created_at: string; issue_url: string }>): Map<number, Date> {
+  const newest = new Map<number, Date>();
   for (const c of comments) {
+    const issueNumber = Number(c.issue_url.split("/").pop());
     const at = new Date(c.created_at);
-    if (!newest || at > newest) newest = at;
+    const known = newest.get(issueNumber);
+    if (!known || at > known) newest.set(issueNumber, at);
   }
   return newest;
 }
 
-type SearchIssueItem = GitHubIssueRef & { title?: string; body?: string | null };
+type MarkedIssue = GitHubIssueRef & { title?: string; body?: string | null };
 
 /**
- * GitHub's issue search matches phrases on word tokens (`-` and `:` split
- * them), so the search for `trigger-failure-task:job-search` also returns
- * job-search-api's issue. Closing that on job-search's recovery would hide a
- * live failure. Keep only the issues that name exactly this task: the full
- * task marker, or (legacy, pre-marker issues) a fingerprint marker plus the
- * exact `${taskId}: ` title prefix.
+ * Keep only the issues that name exactly this task: the full task marker
+ * (`job-search` must not match job-search-api's issue), or (legacy, pre-marker
+ * issues) a fingerprint marker plus the exact `${taskId}: ` title prefix.
  */
 export function keepExactTaskMatches(
-  items: SearchIssueItem[],
+  items: MarkedIssue[],
   taskId: string,
   mode: "marker" | "legacy",
 ): GitHubIssueRef[] {
@@ -235,19 +311,42 @@ export function keepExactTaskMatches(
     .map((i) => ({ number: i.number, html_url: i.html_url }));
 }
 
-export function taskMarkerSearchQuery(repo: string, taskId: string): string {
-  return `repo:${repo} type:issue state:open in:body "trigger-failure-task:${taskId}"`;
+type ClosedIssue = { number: number; closedAt: Date };
+
+/** The OPEN issues `taskId` filed: by task marker, else the legacy match. */
+function openIssuesOfTask(issues: RepoIssue[], taskId: string): GitHubIssueRef[] {
+  const open = issues.filter((i) => i.state === "open");
+  const byMarker = keepExactTaskMatches(open, taskId, "marker");
+  return byMarker.length > 0 ? byMarker : keepExactTaskMatches(open, taskId, "legacy");
 }
 
-export function legacyTaskSearchQuery(repo: string, taskId: string): string {
-  return `repo:${repo} type:issue state:open in:body "trigger-failure:" in:title "${taskId}: "`;
+/**
+ * The last closed of this task's closed issues, or `null`. Failures up
+ * to then have been dealt with, whatever their error or the reason for closing.
+ * A reopened issue is open, so it does not count. The same task id exists in
+ * more than one project, so an issue that names another project does not
+ * count either.
+ */
+function lastClosedIssue(issues: RepoIssue[], projectKey: string, taskId: string): ClosedIssue | null {
+  let last: ClosedIssue | null = null;
+  for (const issue of issues) {
+    if (issue.state !== "closed" || !issue.closedAt) continue;
+    const namesTask =
+      extractTaskMarker(issue.body) === null
+        ? keepExactTaskMatches([issue], taskId, "legacy").length > 0
+        : keepExactTaskMatches([issue], taskId, "marker").length > 0;
+    const project = /^\*\*Project:\*\* (\S+)/m.exec(issue.body)?.[1];
+    if (!namesTask || (project && project !== projectKey)) continue;
+    if (!last || issue.closedAt > last.closedAt) last = { number: issue.number, closedAt: issue.closedAt };
+  }
+  return last;
 }
 
 // ---------------------------------------------------------------------------
 // Orchestration
 // ---------------------------------------------------------------------------
 
-export type FiledAction = "created" | "commented" | "throttled" | "recovered";
+export type FiledAction = "created" | "commented" | "throttled" | "recovered" | "already-closed";
 
 export type FiledResult = {
   project: string;
@@ -265,35 +364,92 @@ export type SweepResult = {
   errors: string[];
 };
 
+/** Thrown once everything readable has been handled, when a project's runs or a
+ * repo's issues could not be read: such a sweep must not look successful. */
+export class SweepIncompleteError extends Error {
+  result: SweepResult;
+  constructor(unread: string[], result: SweepResult) {
+    super(redactSecrets(`failure-alert sweep incomplete: ${unread.join("; ")}`));
+    this.name = "SweepIncompleteError";
+    this.result = result;
+  }
+}
+
 type ClientFactory = (ghToken: string, repo: string) => GitHubIssueClient;
 
+/** One repo for one sweep: its issues and recent comments are each read once,
+ * on first use, and a failed read stays failed. */
+type RepoSession = {
+  client: GitHubIssueClient;
+  issues(): Promise<RepoIssue[]>;
+  commentTimes(): Promise<Map<number, Date>>;
+};
+
+function openRepoSessions(ghToken: string, makeClient: ClientFactory, now: Date): (repo: string) => RepoSession {
+  const sessions = new Map<string, RepoSession>();
+  return (repo) => {
+    const known = sessions.get(repo);
+    if (known) return known;
+
+    const client = makeClient(ghToken, repo);
+    let issues: Promise<RepoIssue[]> | undefined;
+    let commentTimes: Promise<Map<number, Date>> | undefined;
+    const session: RepoSession = {
+      client,
+      issues: () =>
+        (issues ??= client.listIssues().catch((err: unknown) => {
+          // A refusal is what the fallback repo is for; on that repo it is not.
+          if (err instanceof GitHubAccessError && repo !== DEFAULT_OWNING_REPO) throw err;
+          throw new RepoUnreadError(repo, "issues", err);
+        })),
+      commentTimes: () =>
+        // Never a reason to fall back: the issue is here, so filing it
+        // elsewhere would duplicate it.
+        (commentTimes ??= client
+          .listCommentTimes(new Date(now.getTime() - COMMENT_THROTTLE_MS))
+          .catch((err: unknown) => {
+            throw new RepoUnreadError(repo, "comments", err);
+          })),
+    };
+    sessions.set(repo, session);
+    return session;
+  };
+}
+
 async function reportOneFailure(
-  projectKey: string,
-  taskId: string,
-  assessment: TaskAssessment,
-  ghToken: string,
-  makeClient: ClientFactory
+  ctx: FailureContext,
+  repoSession: (repo: string) => RepoSession,
+  now: Date
 ): Promise<FiledResult> {
-  const intendedRepo = getOwningRepo(projectKey, taskId);
+  const { project, taskId, assessment } = ctx;
+  const intendedRepo = getOwningRepo(project, taskId);
 
   async function fileAgainst(repo: string, fallbackFrom: string | null): Promise<FiledResult> {
-    const client = makeClient(ghToken, repo);
-    const issue = buildFailureIssue({ project: projectKey, taskId, assessment });
+    const session = repoSession(repo);
+    const issue = buildFailureIssue(ctx);
+    const issues = await session.issues();
+    const done = (action: FiledAction, issueNumber: number): FiledResult =>
+      ({ project, taskId, action, repo, issueNumber });
 
-    const existing = await client.findByFingerprint(issue.fingerprint);
+    const marker = buildFingerprintMarker(issue.fingerprint);
+    const existing = issues.find((i) => i.state === "open" && i.body.includes(marker));
     if (existing) {
-      const lastCommentAt = await client.getLastCommentAt(existing.number);
-      if (shouldThrottleComment(lastCommentAt)) {
-        return { project: projectKey, taskId, action: "throttled", repo, issueNumber: existing.number };
-      }
-      const comment = buildFailureComment({ project: projectKey, taskId, assessment });
-      await client.commentOnIssue(existing.number, comment);
-      return { project: projectKey, taskId, action: "commented", repo, issueNumber: existing.number };
+      const times = await session.commentTimes();
+      if (shouldThrottleComment(times.get(existing.number) ?? null, now)) return done("throttled", existing.number);
+      await session.client.commentOnIssue(existing.number, buildFailureComment(ctx));
+      times.set(existing.number, now);
+      return done("commented", existing.number);
+    }
+
+    const closed = lastClosedIssue(issues, project, taskId);
+    if (closed && new Date(assessment.streak[0]!.createdAt) <= closed.closedAt) {
+      return done("already-closed", closed.number);
     }
 
     const body = fallbackFrom ? buildFallbackNote(fallbackFrom) + issue.body : issue.body;
-    const created = await client.createIssue(issue.title, body, issue.labels);
-    return { project: projectKey, taskId, action: "created", repo, issueNumber: created.number };
+    const created = await session.client.createIssue(issue.title, body, issue.labels);
+    issues.push({ ...created, title: issue.title, body, state: "open", closedAt: null });
+    return done("created", created.number);
   }
 
   try {
@@ -317,21 +473,24 @@ async function closeRecoveredIssues(
   projectKey: string,
   taskId: string,
   recoveredRun: RawRun,
-  ghToken: string,
-  makeClient: ClientFactory
+  repoSession: (repo: string) => RepoSession,
+  now: Date
 ): Promise<FiledResult[]> {
   const intendedRepo = getOwningRepo(projectKey, taskId);
 
   async function closeAgainst(repo: string): Promise<FiledResult[]> {
-    const client = makeClient(ghToken, repo);
-    const openIssues = await client.findOpenByTask(taskId);
+    const session = repoSession(repo);
+    const issues = await session.issues();
     const comment = buildRecoveryComment(recoveredRun);
 
     const results: FiledResult[] = [];
-    for (const issue of openIssues) {
-      await client.commentOnIssue(issue.number, comment);
-      await client.closeIssue(issue.number);
-      results.push({ project: projectKey, taskId, action: "recovered", repo, issueNumber: issue.number });
+    for (const { number } of openIssuesOfTask(issues, taskId)) {
+      await session.client.commentOnIssue(number, comment);
+      await session.client.closeIssue(number);
+      const closed = issues.find((i) => i.number === number)!;
+      closed.state = "closed";
+      closed.closedAt = now;
+      results.push({ project: projectKey, taskId, action: "recovered", repo, issueNumber: number });
     }
     return results;
   }
@@ -369,8 +528,12 @@ export type SweepDeps = {
   windowDays?: number;
 };
 
-/** One sweep across all `MONITORED_PROJECTS`. Never throws for a single
- * project/task's failure — collects it in `errors` and keeps going. */
+/**
+ * One sweep across all `MONITORED_PROJECTS`. A single project's or task's
+ * failure is collected in `errors` and the rest is still handled. If a
+ * project's runs or a repo's issues could not be read, it then throws
+ * `SweepIncompleteError`.
+ */
 export async function runFailureAlertSweep(deps: SweepDeps): Promise<SweepResult> {
   const now = deps.now ?? new Date();
   const windowStart = new Date(now.getTime() - (deps.windowDays ?? 7) * 24 * 3_600_000);
@@ -379,6 +542,13 @@ export async function runFailureAlertSweep(deps: SweepDeps): Promise<SweepResult
 
   const filed: FiledResult[] = [];
   const errors: string[] = [];
+  const unreadProjects: string[] = [];
+  const unreadRepos = new Map<string, string>();
+
+  function recordTaskError(projectKey: string, taskId: string, err: unknown): void {
+    if (err instanceof RepoUnreadError) unreadRepos.set(err.repo, err.message);
+    else errors.push(`${projectKey}/${taskId}: ${err instanceof Error ? err.message : String(err)}`);
+  }
 
   let ghToken: string;
   try {
@@ -387,12 +557,14 @@ export async function runFailureAlertSweep(deps: SweepDeps): Promise<SweepResult
     return { filed, errors: [`resolveGhToken: ${err instanceof Error ? err.message : String(err)}`] };
   }
 
+  const repoSession = openRepoSessions(ghToken, makeClient, now);
+
   for (const { key: projectKey } of MONITORED_PROJECTS) {
     let runs: RawRun[];
     try {
       runs = await fetchRuns(projectKey, windowStart);
     } catch (err) {
-      errors.push(`${projectKey}: failed to fetch runs — ${err instanceof Error ? err.message : String(err)}`);
+      unreadProjects.push(`${projectKey}: failed to fetch runs — ${err instanceof Error ? err.message : String(err)}`);
       continue;
     }
 
@@ -414,22 +586,26 @@ export async function runFailureAlertSweep(deps: SweepDeps): Promise<SweepResult
         const enrichedAssessment = applyFetchedRunError(assessment, fetchResult);
 
         try {
-          filed.push(await reportOneFailure(projectKey, taskId, enrichedAssessment, ghToken, makeClient));
+          const ctx = { project: projectKey, taskId, assessment: enrichedAssessment };
+          filed.push(await reportOneFailure(ctx, repoSession, now));
         } catch (err) {
-          errors.push(`${projectKey}/${taskId}: ${err instanceof Error ? err.message : String(err)}`);
+          recordTaskError(projectKey, taskId, err);
         }
         continue;
       }
 
       if (assessment.recoveredRun) {
         try {
-          filed.push(...(await closeRecoveredIssues(projectKey, taskId, assessment.recoveredRun, ghToken, makeClient)));
+          filed.push(...(await closeRecoveredIssues(projectKey, taskId, assessment.recoveredRun, repoSession, now)));
         } catch (err) {
-          errors.push(`${projectKey}/${taskId}: ${err instanceof Error ? err.message : String(err)}`);
+          recordTaskError(projectKey, taskId, err);
         }
       }
     }
   }
 
+  const unread = [...unreadProjects, ...unreadRepos.values()];
+  errors.push(...unread);
+  if (unread.length > 0) throw new SweepIncompleteError(unread, { filed, errors });
   return { filed, errors };
 }

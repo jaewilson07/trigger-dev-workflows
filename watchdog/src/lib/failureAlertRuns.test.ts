@@ -101,14 +101,13 @@ test("a daily failing task hidden behind a day of busy runs is filed by the swee
 
   const titles: string[] = [];
   const client: GitHubIssueClient = {
-    findByFingerprint: async () => null,
+    listIssues: async () => [],
+    listCommentTimes: async () => new Map(),
     createIssue: async (title) => {
       titles.push(title);
       return { number: 1, html_url: "https://example.invalid/1" };
     },
     commentOnIssue: async () => {},
-    getLastCommentAt: async () => null,
-    findOpenByTask: async () => [],
     closeIssue: async () => {},
   };
   const result = await runFailureAlertSweep({
@@ -250,3 +249,29 @@ test("one project's reading has an overall deadline", async () => {
     /watchdog.*failed runs.*TimeoutError/,
   );
 });
+
+// The window and the status filter (#391).
+
+test("a failure older than the window does not get its task looked up", async () => {
+  const { fetchImpl, requests } = fakeServer([run("long-gone", "FAILED", 8 * 24), run("broken", "FAILED", 30)]);
+
+  const runs = await list(fetchImpl);
+
+  assert.deepEqual(lookedUp(requests), ["broken"]);
+  assert.deepEqual(runs.map((r) => r.taskIdentifier), ["broken"]);
+});
+
+test("a task's list leaves out its runs older than the window", async () => {
+  const inside = run("broken", "FAILED", 30);
+  const { fetchImpl } = fakeServer([inside, run("broken", "FAILED", 8 * 24), run("broken", "FAILED", 9 * 24)]);
+
+  assert.deepEqual((await list(fetchImpl)).map((r) => r.id), [inside.id]);
+});
+
+for (const status of ["FAILED", "CRASHED", "SYSTEM_FAILURE", "TIMED_OUT", "INTERRUPTED"]) {
+  test(`a ${status} run older than an hour gets its task read`, async () => {
+    const { fetchImpl } = fakeServer([run("broken", status, 30)]);
+
+    assert.deepEqual((await list(fetchImpl)).map((r) => r.status), [status]);
+  });
+}
