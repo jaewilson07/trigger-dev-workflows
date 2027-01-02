@@ -259,16 +259,21 @@ test("runFailureAlertSweep: covers all three monitored projects by default", asy
   );
 });
 
-test("runFailureAlertSweep: a GH token resolution failure is reported, not thrown", async () => {
-  const result = await runFailureAlertSweep({
+test("runFailureAlertSweep: a GH token resolution failure fails the sweep, without the error's text", async () => {
+  const sweeping = runFailureAlertSweep({
     resolveGhToken: async () => {
-      throw new Error("Infisical unreachable");
+      throw new TypeError("answer body: ghp_leaked_by_the_secret_store");
     },
     fetchRuns: async () => [],
     fetchRunDetail: async () => ({}),
   });
-  assert.equal(result.filed.length, 0);
-  assert.match(result.errors[0]!, /Infisical unreachable/);
+
+  await assert.rejects(sweeping, (err: Error) => {
+    assert.match(err.message, /resolveGhToken failed \(TypeError\)/);
+    assert.doesNotMatch(`${err.message}\n${err.stack}\n${JSON.stringify(err)}`, /answer body|ghp_/);
+    assert.equal(err.cause, undefined);
+    return true;
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -611,13 +616,13 @@ function fakeGitHub(
       return Response.json({ number: created.number, html_url: "https://example.invalid" }, { status: 201 });
     }
     if (method === "POST" && commentsPath) {
-      comments.push({ repo: repo!, number: Number(commentsPath[1]), body: sent.body!, created_at: new Date().toISOString() });
+      comments.push({ repo: repo!, number: Number(commentsPath[1]), body: sent.body!, created_at: SWEEP_NOW.toISOString() });
       return Response.json({}, { status: 201 });
     }
     assert.equal(method, "PATCH");
     const issue = issuesOf(repo!).find((i) => i.number === Number(rest!.slice(1)))!;
     issue.state = "closed";
-    issue.closed_at = new Date().toISOString();
+    issue.closed_at = SWEEP_NOW.toISOString();
     return Response.json({});
   }) as typeof fetch;
 
@@ -625,6 +630,7 @@ function fakeGitHub(
     fetchImpl,
     requests,
     comments,
+    issuesOf,
     makeClient: (token: string, repo: string) => createGitHubIssueClient(token, repo, fetchImpl),
     /** `"repo#number"` of every issue created during the test. */
     created: () => [...repos].flatMap(([repo, list]) => list.filter((i) => i.number >= 1000).map((i) => `${repo}#${i.number}`)),
@@ -645,9 +651,9 @@ function succeeded(taskId: string): RawRun[] {
   return [run({ taskIdentifier: taskId, status: "COMPLETED", createdAt: "2027-01-02T11:00:00Z" })];
 }
 
-function sweep(hub: ReturnType<typeof fakeGitHub>, runsByProject: Record<string, RawRun[]>) {
+function sweep(hub: ReturnType<typeof fakeGitHub>, runsByProject: Record<string, RawRun[]>, now = SWEEP_NOW) {
   return runFailureAlertSweep({
-    now: SWEEP_NOW,
+    now,
     resolveGhToken: async () => TOKEN,
     fetchRunDetail: async () => ({}),
     fetchRuns: async (projectKey) => runsByProject[projectKey] ?? [],
@@ -725,8 +731,15 @@ test("a closed issue of another task, another project or no task does not stop a
 test("a reopened issue is an open issue: it gets the comment, and no second issue", async () => {
   const hub = fakeGitHub();
   await sweep(hub, { watchdog: failing("daily-report") });
-  // Reopened: state open, and GitHub clears closed_at.
-  const result = await sweep(hub, { watchdog: failing("daily-report") });
+  await sweep(hub, { watchdog: succeeded("daily-report") });
+  const [issue] = hub.issuesOf(DEFAULT_REPO);
+  assert.equal(issue!.state, "closed");
+
+  // A person reopens it; GitHub clears closed_at.
+  issue!.state = "open";
+  issue!.closed_at = null;
+  const aDayLater = new Date(SWEEP_NOW.getTime() + 25 * 3_600_000);
+  const result = await sweep(hub, { watchdog: failing("daily-report") }, aDayLater);
 
   assert.deepEqual(result.filed.map((f) => f.action), ["commented"]);
   assert.equal(hub.created().length, 1);
@@ -873,4 +886,91 @@ test("a project that cannot be read: the others are handled, then the sweep fail
 
   await rejectsNaming(sweeping, "watchdog", "more than 60 pages");
   assert.equal(hub.created().length, 1);
+});
+
+// One task id in two projects, and what one sweep remembers (#391 review).
+
+const EA = "executive-assistant";
+const IB = "indb-blues";
+const actions = (result: { filed: FiledResult[] }) => result.filed.map((f) => `${f.project} ${f.action}`);
+
+for (const [broken, healthy] of [
+  [EA, IB],
+  [IB, EA],
+] as const) {
+  test(`${healthy}'s success does not close ${broken}'s issue for the same task id`, async () => {
+    const hub = fakeGitHub();
+    const runs = { [broken]: failing("deliver-notion"), [healthy]: succeeded("deliver-notion") };
+
+    await sweep(hub, runs);
+    const second = await sweep(hub, runs);
+    const third = await sweep(hub, runs);
+
+    assert.deepEqual(hub.issuesOf(DEFAULT_REPO).map((i) => i.state), ["open"]);
+    assert.deepEqual(actions(second), [`${broken} commented`]);
+    assert.deepEqual(actions(third), [`${broken} throttled`]);
+  });
+
+  test(`${broken}'s own success closes its issue, whatever ${healthy} does`, async () => {
+    const hub = fakeGitHub();
+    await sweep(hub, { [broken]: failing("deliver-notion"), [healthy]: succeeded("deliver-notion") });
+
+    const result = await sweep(hub, { [broken]: succeeded("deliver-notion"), [healthy]: succeeded("deliver-notion") });
+
+    assert.deepEqual(actions(result), [`${broken} recovered`]);
+    assert.deepEqual(hub.issuesOf(DEFAULT_REPO).map((i) => i.state), ["closed"]);
+  });
+}
+
+test("a failing run created at the moment the issue was closed is not filed again", async () => {
+  const at = "2027-01-01T10:00:00Z";
+  const hub = fakeGitHub({ [DEFAULT_REPO]: [closedAt(1, "daily-report", at)] });
+
+  await sweep(hub, { watchdog: failing("daily-report", at) });
+
+  assert.deepEqual(hub.created(), []);
+});
+
+test("an issue created in a sweep is seen by the rest of that sweep", async () => {
+  const hub = fakeGitHub();
+
+  const result = await sweep(hub, { [EA]: failing("deliver-notion"), [IB]: failing("deliver-notion") });
+
+  assert.deepEqual(actions(result), [`${EA} created`, `${IB} commented`]);
+  assert.equal(hub.created().length, 1);
+});
+
+test("a comment posted in a sweep throttles the rest of that sweep", async () => {
+  const hub = fakeGitHub();
+  await sweep(hub, { [EA]: failing("deliver-notion") });
+
+  const result = await sweep(hub, { [EA]: failing("deliver-notion"), [IB]: failing("deliver-notion") });
+
+  assert.deepEqual(actions(result), [`${EA} commented`, `${IB} throttled`]);
+  assert.equal(hub.comments.length, 1);
+});
+
+/** An open issue that names no project, so it belongs to either. */
+function unplaced(): HubIssue {
+  return hubIssue(1, "deliver-notion", {
+    body: "<!-- trigger-failure:0123456789abcdef -->\n<!-- trigger-failure-task:deliver-notion -->",
+  });
+}
+
+test("an issue closed in a sweep is not closed again by that sweep", async () => {
+  const hub = fakeGitHub({ [DEFAULT_REPO]: [unplaced()] });
+
+  const result = await sweep(hub, { [EA]: succeeded("deliver-notion"), [IB]: succeeded("deliver-notion") });
+
+  assert.deepEqual(actions(result), [`${EA} recovered`]);
+  assert.equal(hub.comments.length, 1);
+});
+
+test("an issue closed in a sweep counts as closed for the rest of that sweep", async () => {
+  const hub = fakeGitHub({ [DEFAULT_REPO]: [unplaced()] });
+
+  const result = await sweep(hub, { [EA]: succeeded("deliver-notion"), [IB]: failing("deliver-notion") });
+
+  assert.deepEqual(actions(result), [`${EA} recovered`, `${IB} already-closed`]);
+  assert.deepEqual(hub.created(), []);
 });

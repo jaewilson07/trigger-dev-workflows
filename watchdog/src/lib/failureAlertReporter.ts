@@ -313,30 +313,28 @@ export function keepExactTaskMatches(
 
 type ClosedIssue = { number: number; closedAt: Date };
 
-/** The OPEN issues `taskId` filed: by task marker, else the legacy match. */
-function openIssuesOfTask(issues: RepoIssue[], taskId: string): GitHubIssueRef[] {
-  const open = issues.filter((i) => i.state === "open");
-  const byMarker = keepExactTaskMatches(open, taskId, "marker");
-  return byMarker.length > 0 ? byMarker : keepExactTaskMatches(open, taskId, "legacy");
+/**
+ * Whether `issue` is one `taskId` of `projectKey` filed: it names the task by
+ * its marker or, filed before that existed, by title prefix and fingerprint
+ * marker. The same task id exists in more than one project, so an issue that
+ * names another project is not this one's; one that names none is.
+ */
+function belongsToTask(issue: RepoIssue, projectKey: string, taskId: string): boolean {
+  const project = /^\*\*Project:\*\* (\S+)/m.exec(issue.body)?.[1];
+  if (project && project !== projectKey) return false;
+  const mode = extractTaskMarker(issue.body) === null ? "legacy" : "marker";
+  return keepExactTaskMatches([issue], taskId, mode).length > 0;
 }
 
 /**
- * The last closed of this task's closed issues, or `null`. Failures up
- * to then have been dealt with, whatever their error or the reason for closing.
- * A reopened issue is open, so it does not count. The same task id exists in
- * more than one project, so an issue that names another project does not
- * count either.
+ * The last closed of this task's closed issues, or `null`. Failures up to then
+ * have been dealt with, whatever their error or the reason for closing. A
+ * reopened issue is open, so it does not count.
  */
 function lastClosedIssue(issues: RepoIssue[], projectKey: string, taskId: string): ClosedIssue | null {
   let last: ClosedIssue | null = null;
   for (const issue of issues) {
-    if (issue.state !== "closed" || !issue.closedAt) continue;
-    const namesTask =
-      extractTaskMarker(issue.body) === null
-        ? keepExactTaskMatches([issue], taskId, "legacy").length > 0
-        : keepExactTaskMatches([issue], taskId, "marker").length > 0;
-    const project = /^\*\*Project:\*\* (\S+)/m.exec(issue.body)?.[1];
-    if (!namesTask || (project && project !== projectKey)) continue;
+    if (issue.state !== "closed" || !issue.closedAt || !belongsToTask(issue, projectKey, taskId)) continue;
     if (!last || issue.closedAt > last.closedAt) last = { number: issue.number, closedAt: issue.closedAt };
   }
   return last;
@@ -364,8 +362,9 @@ export type SweepResult = {
   errors: string[];
 };
 
-/** Thrown once everything readable has been handled, when a project's runs or a
- * repo's issues could not be read: such a sweep must not look successful. */
+/** Thrown when the sweep could not see everything: no GitHub token, or (once
+ * everything readable has been handled) a project's runs or a repo's issues
+ * could not be read. Such a sweep must not look successful. */
 export class SweepIncompleteError extends Error {
   result: SweepResult;
   constructor(unread: string[], result: SweepResult) {
@@ -484,12 +483,13 @@ async function closeRecoveredIssues(
     const comment = buildRecoveryComment(recoveredRun);
 
     const results: FiledResult[] = [];
-    for (const { number } of openIssuesOfTask(issues, taskId)) {
+    const open = issues.filter((i) => i.state === "open" && belongsToTask(i, projectKey, taskId));
+    for (const issue of open) {
+      const { number } = issue;
       await session.client.commentOnIssue(number, comment);
       await session.client.closeIssue(number);
-      const closed = issues.find((i) => i.number === number)!;
-      closed.state = "closed";
-      closed.closedAt = now;
+      issue.state = "closed";
+      issue.closedAt = now;
       results.push({ project: projectKey, taskId, action: "recovered", repo, issueNumber: number });
     }
     return results;
@@ -532,7 +532,7 @@ export type SweepDeps = {
  * One sweep across all `MONITORED_PROJECTS`. A single project's or task's
  * failure is collected in `errors` and the rest is still handled. If a
  * project's runs or a repo's issues could not be read, it then throws
- * `SweepIncompleteError`.
+ * `SweepIncompleteError`. It throws the same at once without a GitHub token.
  */
 export async function runFailureAlertSweep(deps: SweepDeps): Promise<SweepResult> {
   const now = deps.now ?? new Date();
@@ -554,7 +554,9 @@ export async function runFailureAlertSweep(deps: SweepDeps): Promise<SweepResult
   try {
     ghToken = await deps.resolveGhToken();
   } catch (err) {
-    return { filed, errors: [`resolveGhToken: ${err instanceof Error ? err.message : String(err)}`] };
+    // By name only: the message can quote the secret store's answer.
+    const failure = `resolveGhToken failed (${err instanceof Error ? err.name : typeof err})`;
+    throw new SweepIncompleteError([failure], { filed, errors: [failure] });
   }
 
   const repoSession = openRepoSessions(ghToken, makeClient, now);

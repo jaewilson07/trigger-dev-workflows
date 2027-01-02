@@ -362,7 +362,7 @@ export function shouldThrottleComment(lastCommentAt: Date | null, now: Date = ne
  * Comment posted on an open issue once its task's newest run has succeeded
  * (jaewilson07/trigger-dev-workflows#206 follow-up: "no close on recovery").
  * `runFailureAlertSweep` posts this then closes the issue (`state_reason:
- * "completed"`) for every open issue `findOpenByTask` finds for the task.
+ * "completed"`) for every open issue that belongs to the project and task.
  */
 export function buildRecoveryComment(recoveredRun: RawRun): string {
   const friendly = recoveredRun.friendlyId ?? recoveredRun.id;
