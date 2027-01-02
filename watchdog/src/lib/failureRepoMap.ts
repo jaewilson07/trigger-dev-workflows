@@ -42,6 +42,9 @@
  *   clone `indb_discordbot`/`cboti`, but have no failure history yet to
  *   attribute one way or the other — default until a real failure shows a
  *   repo-specific pattern.
+ * - `mdrag-extract-tick` (watchdog) only calls the extraction service over HTTP.
+ *   A failure may belong to that service, its deployment or this harness, so it
+ *   stays here to be triaged.
  * - every `*-docs-ingest` vendor-docs task (watchdog) already has its own
  *   failure-reporting path straight to this repo
  *   (`watchdog/src/lib/vendorDocsIngest.ts`'s `withVendorDocsFailureReporting`,

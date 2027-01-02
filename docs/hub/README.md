@@ -18,6 +18,8 @@ end to end", it belongs here.
 - [`ingest-community-sources.md`](./ingest-community-sources.md) — how
   Domo community source ingestion (forums, docs) actually works today, and
   what doesn't exist yet.
+- [`mdrag-extract-tick.md`](./mdrag-extract-tick.md) — the minute tick that
+  drives the mdrag extraction service, and how to turn it on.
 - [`trigger-dev-auth.md`](./trigger-dev-auth.md) — how self-hosted
   trigger.dev's programmatic API auth actually works (token types,
   validation path, the trigger endpoint contract). For where the real
