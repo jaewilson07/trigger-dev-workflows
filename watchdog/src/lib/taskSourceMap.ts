@@ -32,6 +32,7 @@ const TASK_SOURCE_PATHS: Record<string, string> = {
   [key("watchdog", "infra-health-deliver")]: "watchdog/src/trigger/infra-health-deliver.ts",
   [key("watchdog", "infra-health-research")]: "watchdog/src/trigger/infra-health-research.ts",
   [key("watchdog", "infrastructure-health-report")]: "watchdog/src/trigger/infraHealthReport.ts",
+  [key("watchdog", "mdrag-extract-tick")]: "watchdog/src/trigger/mdragExtractTick.ts",
   [key("watchdog", "ensure-reflection-schedule")]: "watchdog/src/trigger/reflectionScheduleEnsure.ts",
   [key("watchdog", "repo-monitor-report")]: "watchdog/src/trigger/repoMonitorReport.ts",
   [key("watchdog", "slack-community-journal")]: "watchdog/src/trigger/slackCommunityJournal.ts",
